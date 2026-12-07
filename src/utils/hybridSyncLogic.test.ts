@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import type { DatabaseState, SchoolAccount } from '../types/evoting.ts';
 import { SEED_DATABASE } from '../data/seedData.ts';
 import {
+  isHybridServerFallback,
   mergeHybridDeltaIntoDb,
   mergeSchoolsDelta,
   shouldPullFromSignal,
@@ -145,4 +146,29 @@ test('mergeSchoolsDelta merges remote school updates and honors deletions includ
 
   const afterDeleteAll = mergeSchoolsDelta(merged, [], ['sma_2_kota']);
   assert.equal(afterDeleteAll.length, 0);
+});
+
+test('isHybridServerFallback detects unconfigured Netlify Cloud SQL responses without masking auth errors', () => {
+  assert.equal(
+    isHybridServerFallback(
+      { ok: false, fallback: true, cloudSqlConfigured: false, code: 'CLOUD_SQL_UNCONFIGURED' },
+      200
+    ),
+    true
+  );
+  assert.equal(
+    isHybridServerFallback(
+      {
+        ok: false,
+        error: 'Variabel lingkungan DB_HOST, DB_USER, dan DB_NAME belum dikonfigurasi pada server.',
+      },
+      503
+    ),
+    true
+  );
+  assert.equal(
+    isHybridServerFallback({ ok: false, error: 'Username atau kata sandi tidak cocok.' }, 401),
+    false
+  );
+  assert.equal(isHybridServerFallback({ ok: true, schools: [] }, 200), false);
 });

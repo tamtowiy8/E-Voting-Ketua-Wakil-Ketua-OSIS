@@ -17,6 +17,38 @@ import {
 } from './schoolRegistry.ts';
 import { resolveTheme } from './theme.ts';
 
+export function isHybridServerFallback(payload: unknown, httpStatus?: number): boolean {
+  if (httpStatus === 503) {
+    return true;
+  }
+  if (!payload || typeof payload !== 'object') {
+    return false;
+  }
+  const obj = payload as {
+    ok?: unknown;
+    fallback?: unknown;
+    cloudSqlConfigured?: unknown;
+    code?: unknown;
+    error?: unknown;
+  };
+  if (obj.ok === true) {
+    return false;
+  }
+  if (obj.fallback === true || obj.cloudSqlConfigured === false) {
+    return true;
+  }
+  if (obj.code === 'CLOUD_SQL_UNCONFIGURED') {
+    return true;
+  }
+  if (
+    typeof obj.error === 'string' &&
+    /DB_HOST|DB_USER|DB_NAME|CLOUD_SQL_UNCONFIGURED|belum dikonfigurasi pada server/i.test(obj.error)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export interface HybridDeltaPayload {
   schoolId: string;
   syncTimestamp: string;

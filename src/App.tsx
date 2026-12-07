@@ -651,7 +651,7 @@ function AppContent() {
         let syncedFirestore = item.syncedFirestore;
         let lastError = item.lastError;
 
-        if (!syncedServer) {
+        if (!syncedServer && hasServer) {
           const serverRes = await apiCastVote(item.voterId, item.candidateId, itemSchoolId);
           if (serverRes !== null) {
             if (serverRes.ok) {
@@ -1376,6 +1376,31 @@ function AppContent() {
         }
       }
 
+      if (!isBrowserOffline && !hasExpressBackend()) {
+        const castRes = castVoteInState(
+          latestLocalDb,
+          activeVoterId,
+          candidateId,
+          new Date().toISOString()
+        );
+        const saved = commitDb({ ...castRes.nextState, schoolId });
+        setCloudSummary(buildOptimisticCloudSummary(saved, SHARED_WORKSPACE_OWNER_ID));
+        setActiveVoterSnapshot({
+          ...targetVoter,
+          hasVoted: true,
+          votedAt: castRes.receipt.timestamp,
+          votedCandidateId: candidateId,
+        });
+        setLocalMutationCounter((c) => c + 1);
+        setImmediateGasPushCounter((c) => c + 1);
+        notify(
+          'success',
+          'Suara Tercatat',
+          'Terima kasih, suara sah Anda telah disimpan pada perangkat ini.'
+        );
+        return castRes.receipt;
+      }
+
       // Fallback offline: simpan aman di antrean lokal hingga kembali online
       const offlineReceipt = persistOfflineVote(
         targetVoter,
@@ -1579,7 +1604,7 @@ function AppContent() {
     if (res?.ok) {
       await emitHybridSignalAfterMutation(res.syncTimestamp);
     } else {
-      setSyncStatus('error');
+      setSyncStatus(res === null && !hasExpressBackend() ? 'idle' : 'error');
     }
   };
 
@@ -1610,7 +1635,7 @@ function AppContent() {
       if (res?.ok) {
         void emitHybridSignalAfterMutation(res.syncTimestamp);
       } else {
-        setSyncStatus('error');
+        setSyncStatus(res === null && !hasExpressBackend() ? 'idle' : 'error');
       }
     });
   };
@@ -1664,7 +1689,7 @@ function AppContent() {
           if (restoreRes?.ok) {
             await emitHybridSignalAfterMutation(restoreRes.syncTimestamp);
           } else {
-            setSyncStatus('error');
+            setSyncStatus(restoreRes === null && !hasExpressBackend() ? 'idle' : 'error');
           }
         }
       })();
@@ -1706,7 +1731,7 @@ function AppContent() {
       if (res?.ok) {
         void emitHybridSignalAfterMutation(res.syncTimestamp);
       } else {
-        setSyncStatus('error');
+        setSyncStatus(res === null && !hasExpressBackend() ? 'idle' : 'error');
       }
     });
   };
@@ -1730,7 +1755,7 @@ function AppContent() {
       if (res?.ok) {
         void emitHybridSignalAfterMutation(res.syncTimestamp);
       } else {
-        setSyncStatus('error');
+        setSyncStatus(res === null && !hasExpressBackend() ? 'idle' : 'error');
       }
     });
   };
@@ -1761,7 +1786,7 @@ function AppContent() {
       if (res?.ok) {
         void emitHybridSignalAfterMutation(res.syncTimestamp);
       } else {
-        setSyncStatus('error');
+        setSyncStatus(res === null && !hasExpressBackend() ? 'idle' : 'error');
       }
     });
   };
@@ -1784,7 +1809,7 @@ function AppContent() {
       if (res?.ok) {
         void emitHybridSignalAfterMutation(res.syncTimestamp);
       } else {
-        setSyncStatus('error');
+        setSyncStatus(res === null && !hasExpressBackend() ? 'idle' : 'error');
       }
     });
 

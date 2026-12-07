@@ -24,6 +24,7 @@ import {
   loadPendingOfflineVotes,
   reconcilePendingVotesIntoDb,
 } from './offlineVoteQueue';
+import { isHybridServerFallback } from './hybridSyncLogic';
 import { shouldAcceptServerState } from './syncArbitration';
 import {
   CANONICAL_DEFAULT_SCHOOL_ID,
@@ -593,9 +594,16 @@ export async function probeServerBackend(): Promise<boolean> {
       const res = await fetch(`${HYBRID_SYNC_ENDPOINT}?action=lookup-voter&nis=__probe__`, {
         cache: 'no-store',
       });
-      if (res.ok && isJsonResponse(res)) {
-        serverBackendStatus = 'ready';
-        return true;
+      if (isJsonResponse(res)) {
+        const probeData = (await res.json()) as { ok?: unknown };
+        if (isHybridServerFallback(probeData, res.status)) {
+          serverBackendStatus = 'unavailable';
+          return false;
+        }
+        if (res.ok && probeData?.ok !== false) {
+          serverBackendStatus = 'ready';
+          return true;
+        }
       }
       const healthRes = await fetch('/api/health', { cache: 'no-store' });
       if (healthRes.ok && isJsonResponse(healthRes)) {
@@ -655,7 +663,11 @@ async function callHybridSyncEndpoint<T>(
       syncTimestamp?: string;
       schoolId?: string;
     };
-    if (res.ok) {
+    if (isHybridServerFallback(data, res.status)) {
+      serverBackendStatus = 'unavailable';
+      return null;
+    }
+    if (res.ok && data?.ok !== false) {
       serverBackendStatus = 'ready';
     }
     if (
@@ -704,9 +716,13 @@ export async function apiFetchHybridSync(
       return null;
     }
     const data = (await res.json()) as HybridSyncResponse;
-    if (data?.ok) {
-      serverBackendStatus = 'ready';
+    if (isHybridServerFallback(data, res.status) || !data?.ok) {
+      if (isHybridServerFallback(data, res.status)) {
+        serverBackendStatus = 'unavailable';
+      }
+      return null;
     }
+    serverBackendStatus = 'ready';
     return data;
   } catch {
     return null;
@@ -730,12 +746,19 @@ export async function apiLookupVoter(
       cache: 'no-store',
     });
     if (!res.ok || !isJsonResponse(res)) return null;
-    return (await res.json()) as {
+    const data = (await res.json()) as {
       ok: boolean;
       found: boolean;
       voter?: Voter;
       alreadyVoted?: boolean;
     };
+    if (isHybridServerFallback(data, res.status) || !data?.ok) {
+      if (isHybridServerFallback(data, res.status)) {
+        serverBackendStatus = 'unavailable';
+      }
+      return null;
+    }
+    return data;
   } catch {
     return null;
   }

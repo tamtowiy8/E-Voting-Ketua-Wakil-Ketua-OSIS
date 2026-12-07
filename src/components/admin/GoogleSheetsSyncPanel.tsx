@@ -60,7 +60,7 @@ import {
   updateExistingSpreadsheet,
   type SpreadsheetMeta,
 } from '../../utils/googleSheets';
-import { apiFetchLatestState, apiRestoreDatabase } from '../../utils/storage';
+import { apiFetchLatestState, apiRestoreDatabase, hasExpressBackend } from '../../utils/storage';
 import { GoogleSignInButton } from '../GoogleSignInButton';
 
 const SHEET_LINKS_STORAGE_KEY = 'osis_evoting_sheet_links_v1';
@@ -481,8 +481,18 @@ export function GoogleSheetsSyncPanel({
         await clearQuotaLockAndEnableNetwork();
         setSyncStatus('syncing');
         const res = await apiRestoreDatabase(db, false, db.schoolId);
+        if (!res && !hasExpressBackend()) {
+          setSyncStatus('idle');
+          setSyncError(null);
+          onNotify(
+            'info',
+            'Penyimpanan Lokal & Apps Script Aktif',
+            'Data tersimpan aman di perangkat. Untuk sinkronisasi lintas perangkat di Netlify, gunakan Google Apps Script & Google Sheets di halaman ini.'
+          );
+          return;
+        }
         if (!res || !res.ok) {
-          throw new Error('Gagal menyimpan data ke database Cloud SQL via Netlify Function.');
+          throw new Error('Gagal menyimpan data ke database server via Netlify Function.');
         }
         await publishHybridSyncSignal();
         setLastCloudSyncAt(Date.now());
@@ -514,7 +524,13 @@ export function GoogleSheetsSyncPanel({
       try {
         const loaded = await apiFetchLatestState(db.schoolId);
         if (!loaded) {
-          onNotify('info', 'Belum Ada Data Cloud', 'Workspace Cloud SQL sekolah ini masih kosong.');
+          onNotify(
+            'info',
+            !hasExpressBackend() ? 'Mode Lokal & Sheets Aktif' : 'Belum Ada Data Cloud',
+            !hasExpressBackend()
+              ? 'Aplikasi berjalan dengan penyimpanan lokal perangkat. Gunakan Google Apps Script di bawah untuk tarik/kirim data online.'
+              : 'Workspace server untuk sekolah ini masih kosong.'
+          );
         } else {
           onRestoreFromCloud(loaded);
           onNotify(

@@ -26,10 +26,11 @@ export default async function handler(req: Request): Promise<Response> {
     return jsonResponse(
       {
         ok: false,
+        fallback: true,
+        cloudSqlConfigured: false,
         code: 'CLOUD_SQL_UNCONFIGURED',
-        error: 'Variabel lingkungan DB_HOST, DB_USER, dan DB_NAME belum dikonfigurasi pada server.',
       },
-      503
+      200
     );
   }
 
