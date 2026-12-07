@@ -288,7 +288,7 @@ test('normalizeWhatsappNumber normalizes 08, 628, and +62 formats consistently',
   assert.equal(maskWhatsappNumber('081234567890'), '0812••••7890');
 });
 
-test('Admin RBAC restricts ADMIN to Ringkasan & Manajemen DPT only, and restricts Firebase/Sheets, GAS, and Paslon edits to SUPERADMIN', () => {
+test('Admin RBAC separates Master Admin (8 tabs), School Admin (7 tabs), and Panitia (2 tabs)', () => {
   assert.deepEqual(getAllowedAdminTabs('ADMIN'), ['overview', 'dpt']);
   assert.deepEqual(getAllowedAdminTabs('SUPERADMIN'), [
     'overview',
@@ -296,6 +296,15 @@ test('Admin RBAC restricts ADMIN to Ringkasan & Manajemen DPT only, and restrict
     'candidates',
     'staff',
     'settings',
+    'school_pro',
+    'school_chat',
+  ]);
+  assert.deepEqual(getAllowedAdminTabs('MASTER_ADMIN'), [
+    'master_dashboard',
+    'master_schools',
+    'master_pro',
+    'master_complaints',
+    'master_settings',
     'sheets',
     'gas',
     'audit',
@@ -303,17 +312,38 @@ test('Admin RBAC restricts ADMIN to Ringkasan & Manajemen DPT only, and restrict
 
   assert.equal(canAccessAdminTab('ADMIN', 'overview'), true);
   assert.equal(canAccessAdminTab('ADMIN', 'dpt'), true);
-  assert.equal(canAccessAdminTab('ADMIN', 'sheets'), false);
-  assert.equal(canAccessAdminTab('ADMIN', 'gas'), false);
   assert.equal(canAccessAdminTab('ADMIN', 'candidates'), false);
   assert.equal(canAccessAdminTab('ADMIN', 'staff'), false);
   assert.equal(canAccessAdminTab('ADMIN', 'settings'), false);
-  assert.equal(canAccessAdminTab('ADMIN', 'audit'), false);
+  assert.equal(canAccessAdminTab('ADMIN', 'school_pro'), false);
+  assert.equal(canAccessAdminTab('ADMIN', 'master_dashboard'), false);
 
-  assert.equal(canAccessAdminTab('SUPERADMIN', 'sheets'), true);
-  assert.equal(canAccessAdminTab('SUPERADMIN', 'gas'), true);
+  assert.equal(canAccessAdminTab('SUPERADMIN', 'overview'), true);
+  assert.equal(canAccessAdminTab('SUPERADMIN', 'dpt'), true);
+  assert.equal(canAccessAdminTab('SUPERADMIN', 'candidates'), true);
+  assert.equal(canAccessAdminTab('SUPERADMIN', 'staff'), true);
+  assert.equal(canAccessAdminTab('SUPERADMIN', 'settings'), true);
+  assert.equal(canAccessAdminTab('SUPERADMIN', 'school_pro'), true);
+  assert.equal(canAccessAdminTab('SUPERADMIN', 'school_chat'), true);
+  assert.equal(canAccessAdminTab('SUPERADMIN', 'sheets'), false);
+  assert.equal(canAccessAdminTab('SUPERADMIN', 'gas'), false);
+  assert.equal(canAccessAdminTab('SUPERADMIN', 'audit'), false);
+  assert.equal(canAccessAdminTab('SUPERADMIN', 'master_schools'), false);
+  assert.equal(canAccessAdminTab('SUPERADMIN', 'master_pro'), false);
+
+  assert.equal(canAccessAdminTab('MASTER_ADMIN', 'master_dashboard'), true);
+  assert.equal(canAccessAdminTab('MASTER_ADMIN', 'master_schools'), true);
+  assert.equal(canAccessAdminTab('MASTER_ADMIN', 'master_pro'), true);
+  assert.equal(canAccessAdminTab('MASTER_ADMIN', 'master_complaints'), true);
+  assert.equal(canAccessAdminTab('MASTER_ADMIN', 'master_settings'), true);
+  assert.equal(canAccessAdminTab('MASTER_ADMIN', 'sheets'), true);
+  assert.equal(canAccessAdminTab('MASTER_ADMIN', 'gas'), true);
+  assert.equal(canAccessAdminTab('MASTER_ADMIN', 'audit'), true);
+  assert.equal(canAccessAdminTab('MASTER_ADMIN', 'dpt'), false);
+
   assert.equal(canEditVotedCandidate('ADMIN'), false);
   assert.equal(canEditVotedCandidate('SUPERADMIN'), true);
+  assert.equal(canEditVotedCandidate('MASTER_ADMIN'), true);
 });
 
 test('resolveEffectiveVoterLoginMode, encodeVoterQrPayload, parseVoterQrPayload, and validateVoterQrLogin work consistently', () => {

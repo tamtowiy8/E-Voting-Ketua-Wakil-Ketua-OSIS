@@ -27,7 +27,7 @@ export interface Candidate {
   accentColor: string;
 }
 
-export type AdminRole = 'SUPERADMIN' | 'ADMIN';
+export type AdminRole = 'MASTER_ADMIN' | 'SUPERADMIN' | 'ADMIN';
 
 export interface AdminUser {
   id: string;
@@ -35,12 +35,68 @@ export interface AdminUser {
   password: string;
   fullName: string;
   role: AdminRole;
+  schoolId?: string;
+  email?: string;
+  isMasterAdmin?: boolean;
   whatsappNumber?: string;
   qrToken?: string;
   createdAt: string;
 }
 
+export type SchoolStatus = 'pending' | 'verified' | 'rejected' | 'suspended';
+
+export type SchoolPlanTier = 'REGULER' | 'PRO_DEMO' | 'PRO';
+
+export interface SchoolAccount {
+  id: string;
+  schoolName: string;
+  npsn: string;
+  city: string;
+  academicYear: string;
+  electionTitle: string;
+  logoUrl: string;
+  contactPerson: string;
+  adminUsername: string;
+  adminPasswordHash?: string;
+  whatsappNumber?: string;
+  status: SchoolStatus;
+  rejectionReason?: string;
+  verifiedBy?: string;
+  verifiedAt?: string;
+  planTier?: SchoolPlanTier;
+  proDemoClaimed?: boolean;
+  proDemoPromptDismissed?: boolean;
+  proStartedAt?: string;
+  proExpiresAt?: string;
+  activePackageId?: string;
+  activePackageName?: string;
+  lastProReceiptCode?: string;
+  proUpdatedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MasterPlatformSettings {
+  platformTitle: string;
+  platformLogoUrl?: string;
+  masterSignatureUrl?: string;
+  allowSelfRegistration: boolean;
+  defaultAcademicYear: string;
+  theme?: ThemeConfig;
+  updatedBy: string;
+  updatedAt: string;
+}
+
 export type ThemeSurface = 'light' | 'warm' | 'cool';
+
+export type AppFontId =
+  | 'plus-jakarta'
+  | 'outfit'
+  | 'manrope'
+  | 'dm-sans'
+  | 'playfair';
+
+export type BackgroundAnimationId = 'none' | 'aurora' | 'grid' | 'particles';
 
 export interface ThemeConfig {
   presetId: string;
@@ -48,6 +104,78 @@ export interface ThemeConfig {
   secondaryColor: string;
   accentColor: string;
   surfaceMode: ThemeSurface;
+  fontFamily?: AppFontId;
+  backgroundAnimation?: BackgroundAnimationId;
+}
+
+export interface ProPackage {
+  id: string;
+  name: string;
+  priceIdr: number;
+  durationDays: number;
+  description: string;
+  badgeText?: string;
+  isActive: boolean;
+  sortOrder: number;
+  updatedAt: string;
+}
+
+export type PaymentMethodType = 'BANK' | 'QRIS' | 'EWALLET';
+
+export interface ProPaymentMethod {
+  id: string;
+  type: PaymentMethodType;
+  providerName: string;
+  accountNumber: string;
+  accountHolder: string;
+  qrisImageUrl?: string;
+  instructions?: string;
+  isActive: boolean;
+  updatedAt: string;
+}
+
+export type ProRequestStatus = 'pending' | 'approved' | 'rejected';
+
+export interface ProUpgradeRequest {
+  id: string;
+  schoolId: string;
+  schoolName: string;
+  npsn: string;
+  requesterUsername: string;
+  requesterName: string;
+  packageId: string;
+  packageName: string;
+  amountIdr: number;
+  durationDays: number;
+  paymentMethodId: string;
+  paymentMethodLabel: string;
+  senderName: string;
+  paymentProofUrl: string;
+  notes?: string;
+  status: ProRequestStatus;
+  rejectionReason?: string;
+  receiptCode?: string;
+  verifiedBy?: string;
+  verifiedAt?: string;
+  proExpiresAt?: string;
+  notifiedSchool?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ChatSenderRole = 'SCHOOL_ADMIN' | 'MASTER_ADMIN';
+
+export interface SupportChatMessage {
+  id: string;
+  schoolId: string;
+  schoolName: string;
+  senderRole: ChatSenderRole;
+  senderName: string;
+  message: string;
+  readBySchool: boolean;
+  readByMaster: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export type VoterLoginMode = 'NISN' | 'QR_CODE' | 'BOTH';
@@ -84,6 +212,7 @@ export interface VoteReceipt {
 }
 
 export interface DatabaseState {
+  schoolId?: string;
   voters: Voter[];
   candidates: Candidate[];
   admins: AdminUser[];

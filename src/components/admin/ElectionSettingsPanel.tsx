@@ -1,9 +1,10 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CalendarClock,
   Check,
   CheckCircle2,
+  Crown,
   EyeOff,
   ImagePlus,
   KeyRound,
@@ -14,18 +15,27 @@ import {
   RotateCcw,
   Save,
   Smartphone,
+  Sparkles,
+  Type,
   Unlock,
   Vote,
   X,
 } from 'lucide-react';
 import type {
   ElectionSettings,
+  MasterPlatformSettings,
   ThemeConfig,
   ThemeSurface,
   VoterLoginMode,
 } from '../../types/evoting';
 import { resolveEffectiveVoterLoginMode } from '../../utils/electionLogic';
 import {
+  getDefaultAppIdentity,
+  type SchoolEntitlements,
+} from '../../utils/subscriptionLogic';
+import {
+  APP_FONTS,
+  BACKGROUND_ANIMATIONS,
   DEFAULT_THEME,
   resolveTheme,
   THEME_PRESETS,
@@ -34,6 +44,9 @@ import {
 
 interface ElectionSettingsPanelProps {
   settings: ElectionSettings;
+  entitlements?: SchoolEntitlements;
+  masterSettings?: MasterPlatformSettings;
+  onOpenProMenu?: () => void;
   onSaveSettings: (nextSettings: ElectionSettings, action: string, detail: string) => void;
   onResetElection: () => void;
   onNotify: (type: 'success' | 'error' | 'info', title: string, description?: string) => void;
@@ -87,23 +100,37 @@ type SettingsSubMenu = 'BOOTH_LOGIN' | 'IDENTITY' | 'THEME' | 'RESET';
 
 export function ElectionSettingsPanel({
   settings,
+  entitlements,
+  masterSettings,
+  onOpenProMenu,
   onSaveSettings,
   onResetElection,
   onNotify,
 }: ElectionSettingsPanelProps) {
+  const canUseQrLogin = entitlements ? entitlements.canUseQrLogin : true;
+  const canEditIdentity = entitlements ? entitlements.canEditSchoolIdentity : true;
+  const canCustomizeTheme = entitlements ? entitlements.canCustomizeTheme : true;
+  const defaultAppIdentity = getDefaultAppIdentity(masterSettings);
+
   const [activeSubMenu, setActiveSubMenu] = useState<SettingsSubMenu>('BOOTH_LOGIN');
-  const [schoolName, setSchoolName] = useState(settings.schoolName);
+  const [schoolName, setSchoolName] = useState(
+    canEditIdentity ? settings.schoolName : defaultAppIdentity.appName
+  );
   const [academicYear, setAcademicYear] = useState(settings.academicYear);
   const [electionTitle, setElectionTitle] = useState(settings.electionTitle);
-  const [logoUrl, setLogoUrl] = useState(settings.logoUrl);
+  const [logoUrl, setLogoUrl] = useState(
+    canEditIdentity ? settings.logoUrl : defaultAppIdentity.appLogoUrl
+  );
   const [logoError, setLogoError] = useState(false);
   const [isUploadingLogo, setIsUploadingLogo] = useState(false);
   const [startTime, setStartTime] = useState(settings.startTime);
   const [endTime, setEndTime] = useState(settings.endTime);
 
-  const [themeDraft, setThemeDraft] = useState<ThemeConfig>(() => resolveTheme(settings.theme));
+  const [themeDraft, setThemeDraft] = useState<ThemeConfig>(() =>
+    resolveTheme(canCustomizeTheme ? settings.theme : DEFAULT_THEME)
+  );
   const [voterLoginMode, setVoterLoginMode] = useState<VoterLoginMode>(() =>
-    resolveEffectiveVoterLoginMode(settings)
+    canUseQrLogin ? resolveEffectiveVoterLoginMode(settings) : 'NISN'
   );
 
   const [isSavingIdentity, setIsSavingIdentity] = useState(false);
@@ -116,6 +143,25 @@ export function ElectionSettingsPanel({
   // Reset confirmation modal state
   const [showResetModal, setShowResetModal] = useState(false);
   const [resetKeyword, setResetKeyword] = useState('');
+
+  useEffect(() => {
+    setSchoolName(canEditIdentity ? settings.schoolName : defaultAppIdentity.appName);
+    setAcademicYear(settings.academicYear);
+    setElectionTitle(settings.electionTitle);
+    setLogoUrl(canEditIdentity ? settings.logoUrl : defaultAppIdentity.appLogoUrl);
+    setLogoError(false);
+    setStartTime(settings.startTime);
+    setEndTime(settings.endTime);
+    setThemeDraft(resolveTheme(canCustomizeTheme ? settings.theme : DEFAULT_THEME));
+    setVoterLoginMode(canUseQrLogin ? resolveEffectiveVoterLoginMode(settings) : 'NISN');
+  }, [
+    settings,
+    canEditIdentity,
+    canCustomizeTheme,
+    canUseQrLogin,
+    defaultAppIdentity.appName,
+    defaultAppIdentity.appLogoUrl,
+  ]);
 
   const handleLogoFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -149,7 +195,10 @@ export function ElectionSettingsPanel({
     e.preventDefault();
     if (isSavingIdentity) return;
 
-    if (!schoolName.trim() || !academicYear.trim() || !electionTitle.trim()) {
+    const effectiveName = canEditIdentity ? schoolName.trim() : defaultAppIdentity.appName;
+    const effectiveLogo = canEditIdentity ? logoUrl.trim() : defaultAppIdentity.appLogoUrl;
+
+    if (!effectiveName || !academicYear.trim() || !electionTitle.trim()) {
       onNotify(
         'error',
         'Pengaturan Belum Lengkap',
@@ -163,24 +212,36 @@ export function ElectionSettingsPanel({
       onSaveSettings(
         {
           ...settings,
-          schoolName: schoolName.trim(),
+          schoolName: effectiveName,
           academicYear: academicYear.trim(),
           electionTitle: electionTitle.trim(),
-          logoUrl: logoUrl.trim(),
+          logoUrl: effectiveLogo,
           startTime,
           endTime,
-          voterLoginMode,
+          voterLoginMode: canUseQrLogin ? voterLoginMode : 'NISN',
         },
         'UPDATE_SETTINGS',
-        `Memperbarui identitas, logo sekolah & jadwal pemilihan (${schoolName.trim()} - TA ${academicYear.trim()}).`
+        `Memperbarui identitas & jadwal pemilihan (${effectiveName} - TA ${academicYear.trim()}).`
       );
       setIsSavingIdentity(false);
-      onNotify('success', 'Pengaturan Disimpan', 'Identitas sekolah dan jadwal berhasil diperbarui.');
+      onNotify(
+        'success',
+        'Pengaturan Disimpan',
+        canEditIdentity
+          ? 'Identitas sekolah dan jadwal berhasil diperbarui.'
+          : 'Jadwal pemilihan berhasil diperbarui. Nama & Logo mengikuti Default Aplikasi (Mode Reguler).'
+      );
     }, 350);
   };
 
   const handleSaveLoginMode = () => {
     if (isSavingLoginMode) return;
+    if (!canUseQrLogin && voterLoginMode !== 'NISN') {
+      onNotify('info', 'Fitur Mode Pro', 'Login pemilih menggunakan Scan QR hanya tersedia pada Mode Pro.');
+      onOpenProMenu?.();
+      return;
+    }
+    const modeToSave: VoterLoginMode = canUseQrLogin ? voterLoginMode : 'NISN';
     setIsSavingLoginMode(true);
     const labelMap: Record<VoterLoginMode, string> = {
       NISN: 'NIS / NISN (Input Manual)',
@@ -191,21 +252,22 @@ export function ElectionSettingsPanel({
       onSaveSettings(
         {
           ...settings,
-          voterLoginMode,
+          voterLoginMode: modeToSave,
         },
         'UPDATE_VOTER_LOGIN_MODE',
-        `Mengatur metode login pemilih menjadi: ${labelMap[voterLoginMode]}.`
+        `Mengatur metode login pemilih menjadi: ${labelMap[modeToSave]}.`
       );
       setIsSavingLoginMode(false);
       onNotify(
         'success',
         'Metode Login Pemilih Disimpan',
-        `Pemilih sekarang masuk menggunakan mode ${labelMap[voterLoginMode]}.`
+        `Pemilih sekarang masuk menggunakan mode ${labelMap[modeToSave]}.`
       );
     }, 250);
   };
 
   const handleSelectPreset = (presetId: string) => {
+    if (!canCustomizeTheme) return;
     const preset = THEME_PRESETS.find((p) => p.id === presetId);
     if (!preset) return;
     setThemeDraft((prev) => ({
@@ -219,18 +281,23 @@ export function ElectionSettingsPanel({
 
   const handleSaveTheme = () => {
     if (isSavingTheme) return;
+    if (!canCustomizeTheme) {
+      onNotify('info', 'Fitur Mode Pro', 'Kustomisasi Tema, Font & Animasi hanya tersedia pada Mode Pro.');
+      onOpenProMenu?.();
+      return;
+    }
     setIsSavingTheme(true);
     window.setTimeout(() => {
       onSaveSettings(
         {
           ...settings,
-          theme: themeDraft,
+          theme: resolveTheme(themeDraft),
         },
         'UPDATE_THEME',
-        `Mengubah tema aplikasi (${themeDraft.presetId}, latar ${themeDraft.surfaceMode}).`
+        `Mengubah tema, font (${themeDraft.fontFamily || 'plus-jakarta'}), & animasi (${themeDraft.backgroundAnimation || 'none'}).`
       );
       setIsSavingTheme(false);
-      onNotify('success', 'Tema Aplikasi Disimpan', 'Tampilan tema baru telah diterapkan.');
+      onNotify('success', 'Tema Aplikasi Disimpan', 'Tampilan tema, font, dan animasi latar telah diterapkan.');
     }, 350);
   };
 
@@ -508,18 +575,33 @@ export function ElectionSettingsPanel({
             },
           ].map((option) => {
             const Icon = option.icon;
-            const active = voterLoginMode === option.id;
+            const isLockedOption = !canUseQrLogin && option.id !== 'NISN';
+            const active = (canUseQrLogin ? voterLoginMode : 'NISN') === option.id;
             return (
               <button
                 key={option.id}
                 type="button"
                 role="radio"
                 aria-checked={active}
-                onClick={() => setVoterLoginMode(option.id)}
+                data-testid={`voter-login-mode-${option.id.toLowerCase()}`}
+                onClick={() => {
+                  if (isLockedOption) {
+                    onNotify(
+                      'info',
+                      'Fitur Mode Pro Terkunci',
+                      'Login pemilih menggunakan Scan QR Code hanya tersedia pada Mode Pro.'
+                    );
+                    onOpenProMenu?.();
+                    return;
+                  }
+                  setVoterLoginMode(option.id);
+                }}
                 className={`p-4 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between gap-2.5 ${
-                  active
-                    ? 'border-[var(--app-primary)] bg-slate-50 ring-2 ring-[var(--app-primary)]/15'
-                    : 'border-slate-200 bg-white hover:border-slate-300'
+                  isLockedOption
+                    ? 'border-slate-200 bg-slate-50/80 opacity-80'
+                    : active
+                      ? 'border-[var(--app-primary)] bg-slate-50 ring-2 ring-[var(--app-primary)]/15'
+                      : 'border-slate-200 bg-white hover:border-slate-300'
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
@@ -535,9 +617,17 @@ export function ElectionSettingsPanel({
                     </div>
                     <span className="text-sm font-extrabold text-slate-900">{option.title}</span>
                   </div>
-                  {active && <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />}
+                  {isLockedOption ? (
+                    <Lock className="w-4 h-4 text-amber-600 shrink-0" aria-hidden="true" />
+                  ) : (
+                    active && <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />
+                  )}
                 </div>
-                <p className="text-xs text-slate-600 leading-relaxed">{option.desc}</p>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  {isLockedOption
+                    ? `${option.desc} (Tersedia pada Mode Pro)`
+                    : option.desc}
+                </p>
               </button>
             );
           })}
@@ -566,17 +656,45 @@ export function ElectionSettingsPanel({
           </div>
         </div>
 
+        {!canEditIdentity && (
+          <div
+            data-testid="reguler-identity-lock-banner"
+            className="p-4 rounded-xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="flex items-start gap-2.5">
+              <Lock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="text-xs text-amber-950">
+                <p className="font-bold">Nama &amp; Logo Sekolah Menggunakan Default Aplikasi (Mode Reguler)</p>
+                <p className="text-amber-900 mt-0.5">
+                  Upgrade ke Mode Pro untuk menampilkan Nama Sekolah dan Logo OSIS sekolah Anda sendiri.
+                </p>
+              </div>
+            </div>
+            {onOpenProMenu && (
+              <button
+                type="button"
+                onClick={onOpenProMenu}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Crown className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Buka Mode Pro</span>
+              </button>
+            )}
+          </div>
+        )}
+
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div>
             <label htmlFor="set-school" className="block text-xs font-bold text-slate-700 mb-1.5">
-              Nama Sekolah / Lembaga
+              Nama Sekolah / Lembaga {!canEditIdentity && '(Terkunci Mode Reguler)'}
             </label>
             <input
               id="set-school"
               type="text"
-              value={schoolName}
+              disabled={!canEditIdentity}
+              value={canEditIdentity ? schoolName : defaultAppIdentity.appName}
               onChange={(e) => setSchoolName(e.target.value)}
-              className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm"
+              className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
             />
           </div>
 
@@ -609,14 +727,15 @@ export function ElectionSettingsPanel({
           {/* Logo Sekolah Upload from Device Gallery/Folder */}
           <div className="md:col-span-2 p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
             <label className="block text-xs font-bold text-slate-700">
-              Logo Sekolah / OSIS (Unggah dari Galeri atau Folder Perangkat)
+              Logo Sekolah / OSIS (Unggah dari Galeri atau Folder Perangkat){' '}
+              {!canEditIdentity && '· Terkunci Mode Reguler'}
             </label>
 
             <div className="flex flex-col sm:flex-row sm:items-center gap-4">
               <div className="w-16 h-16 rounded-xl bg-white border border-slate-200 p-1.5 flex items-center justify-center shrink-0 overflow-hidden">
-                {logoUrl && !logoError ? (
+                {(canEditIdentity ? logoUrl : defaultAppIdentity.appLogoUrl) && !logoError ? (
                   <img
-                    src={logoUrl}
+                    src={canEditIdentity ? logoUrl : defaultAppIdentity.appLogoUrl}
                     alt="Pratinjau Logo Sekolah"
                     onError={() => setLogoError(true)}
                     className="w-full h-full object-contain"
@@ -632,6 +751,7 @@ export function ElectionSettingsPanel({
                   id="set-logo-file"
                   type="file"
                   accept="image/*"
+                  disabled={!canEditIdentity}
                   onChange={handleLogoFileChange}
                   className="hidden"
                 />
@@ -639,9 +759,9 @@ export function ElectionSettingsPanel({
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    disabled={isUploadingLogo}
+                    disabled={isUploadingLogo || !canEditIdentity}
                     onClick={() => logoInputRef.current?.click()}
-                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[var(--app-primary)] hover:bg-[var(--app-secondary)] disabled:opacity-70 text-white text-xs font-bold transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[var(--app-primary)] hover:bg-[var(--app-secondary)] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold transition-colors cursor-pointer"
                   >
                     {isUploadingLogo ? (
                       <>
@@ -658,11 +778,12 @@ export function ElectionSettingsPanel({
 
                   <button
                     type="button"
+                    disabled={!canEditIdentity}
                     onClick={() => {
                       setLogoUrl(DEFAULT_SCHOOL_LOGO);
                       setLogoError(false);
                     }}
-                    className="px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-xs font-semibold text-slate-700 cursor-pointer"
+                    className="px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50 disabled:cursor-not-allowed text-xs font-semibold text-slate-700 cursor-pointer"
                   >
                     Gunakan Logo Default
                   </button>
@@ -675,13 +796,14 @@ export function ElectionSettingsPanel({
                   <input
                     id="set-logo"
                     type="text"
-                    value={logoUrl}
+                    disabled={!canEditIdentity}
+                    value={canEditIdentity ? logoUrl : defaultAppIdentity.appLogoUrl}
                     onChange={(e) => {
                       setLogoUrl(e.target.value);
                       setLogoError(false);
                     }}
                     placeholder="/src/assets/images/..."
-                    className="w-full h-9 px-3 rounded-lg border border-slate-300 bg-white font-mono text-xs"
+                    className="w-full h-9 px-3 rounded-lg border border-slate-300 bg-white font-mono text-xs disabled:bg-slate-100 disabled:text-slate-500"
                   />
                 </div>
               </div>
@@ -737,7 +859,7 @@ export function ElectionSettingsPanel({
       </form>
       )}
 
-      {/* Sub-Menu 3: Pengaturan Tema Aplikasi */}
+      {/* Sub-Menu 3: Pengaturan Tema, Font & Animasi Latar Aplikasi */}
       {activeSubMenu === 'THEME' && (
       <section
         role="tabpanel"
@@ -745,31 +867,60 @@ export function ElectionSettingsPanel({
         aria-labelledby="theme-settings-heading"
         className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5"
       >
-        <div className="pb-4 border-b border-slate-100 flex items-center justify-between gap-4">
+        <div className="pb-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-2.5">
             <Palette className="w-5 h-5 text-[var(--app-secondary)]" aria-hidden="true" />
             <div>
               <h2 id="theme-settings-heading" className="text-base font-extrabold text-slate-900">
-                Pengaturan Tema Aplikasi
+                Pengaturan Tema, Font &amp; Animasi Latar Belakang
               </h2>
               <p className="text-xs text-slate-500">
-                Sesuaikan palet warna utama, warna aksen, dan nuansa latar aplikasi sesuai identitas sekolah.
+                Sesuaikan palet warna, jenis huruf, nuansa latar, dan animasi latar belakang sekolah Anda.
               </p>
             </div>
           </div>
 
-          <button
-            type="button"
-            disabled={isSavingTheme}
-            onClick={handleResetThemeDefault}
-            className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer whitespace-nowrap"
-          >
-            Reset Tema Default
-          </button>
+          {canCustomizeTheme && (
+            <button
+              type="button"
+              disabled={isSavingTheme}
+              onClick={handleResetThemeDefault}
+              className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer whitespace-nowrap"
+            >
+              Reset Tema Default
+            </button>
+          )}
         </div>
 
+        {!canCustomizeTheme && (
+          <div
+            data-testid="reguler-theme-lock-banner"
+            className="p-4 rounded-xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="flex items-start gap-2.5">
+              <Lock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="text-xs text-amber-950">
+                <p className="font-bold">Tema, Font &amp; Animasi Latar Khusus Mode Pro</p>
+                <p className="text-amber-900 mt-0.5">
+                  Pada Mode Reguler, tampilan tema, font, dan animasi latar menggunakan pengaturan standar aplikasi.
+                </p>
+              </div>
+            </div>
+            {onOpenProMenu && (
+              <button
+                type="button"
+                onClick={onOpenProMenu}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Crown className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Aktifkan Mode Pro</span>
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Presets */}
-        <div>
+        <div className={!canCustomizeTheme ? 'opacity-55 pointer-events-none select-none' : ''}>
           <p className="text-xs font-bold text-slate-700 mb-2.5">Pilihan Tema Cepat</p>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
             {THEME_PRESETS.map((preset) => {
@@ -780,6 +931,7 @@ export function ElectionSettingsPanel({
                 <button
                   key={preset.id}
                   type="button"
+                  disabled={!canCustomizeTheme}
                   onClick={() => handleSelectPreset(preset.id)}
                   className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
                     isSelected
@@ -815,7 +967,11 @@ export function ElectionSettingsPanel({
         </div>
 
         {/* Custom Colors & Surface Mode */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-2">
+        <div
+          className={`grid grid-cols-1 md:grid-cols-2 gap-6 pt-2 ${
+            !canCustomizeTheme ? 'opacity-55 pointer-events-none select-none' : ''
+          }`}
+        >
           <div className="space-y-3">
             <p className="text-xs font-bold text-slate-700">Kustomisasi Warna Manual</p>
             <div className="grid grid-cols-3 gap-3">
@@ -827,6 +983,7 @@ export function ElectionSettingsPanel({
                   <input
                     id="theme-primary"
                     type="color"
+                    disabled={!canCustomizeTheme}
                     value={themeDraft.primaryColor}
                     onChange={(e) =>
                       setThemeDraft((prev) => ({
@@ -851,6 +1008,7 @@ export function ElectionSettingsPanel({
                   <input
                     id="theme-secondary"
                     type="color"
+                    disabled={!canCustomizeTheme}
                     value={themeDraft.secondaryColor}
                     onChange={(e) =>
                       setThemeDraft((prev) => ({
@@ -875,6 +1033,7 @@ export function ElectionSettingsPanel({
                   <input
                     id="theme-accent"
                     type="color"
+                    disabled={!canCustomizeTheme}
                     value={themeDraft.accentColor}
                     onChange={(e) =>
                       setThemeDraft((prev) => ({
@@ -902,6 +1061,7 @@ export function ElectionSettingsPanel({
                   <button
                     key={s.id}
                     type="button"
+                    disabled={!canCustomizeTheme}
                     onClick={() =>
                       setThemeDraft((prev) => ({
                         ...prev,
@@ -924,18 +1084,96 @@ export function ElectionSettingsPanel({
           </div>
         </div>
 
+        {/* Font & Background Animation Selectors */}
+        <div
+          className={`grid grid-cols-1 md:grid-cols-2 gap-6 pt-2 border-t border-slate-100 ${
+            !canCustomizeTheme ? 'opacity-55 pointer-events-none select-none' : ''
+          }`}
+        >
+          <div className="space-y-2.5 pt-2">
+            <p className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+              <Type className="w-4 h-4 text-[var(--app-secondary)]" aria-hidden="true" />
+              <span>Font Utama Aplikasi</span>
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {APP_FONTS.map((font) => {
+                const active = (themeDraft.fontFamily || 'plus-jakarta') === font.id;
+                return (
+                  <button
+                    key={font.id}
+                    type="button"
+                    disabled={!canCustomizeTheme}
+                    data-testid={`school-font-${font.id}`}
+                    onClick={() => setThemeDraft((prev) => ({ ...prev, fontFamily: font.id }))}
+                    className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                      active
+                        ? 'border-slate-900 bg-slate-50 ring-2 ring-slate-900/15'
+                        : 'border-slate-200 bg-white hover:border-slate-300'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold text-slate-900" style={{ fontFamily: font.cssFamily }}>
+                        {font.label}
+                      </span>
+                      {active && <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" aria-hidden="true" />}
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">{font.description}</p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="space-y-2.5 pt-2">
+            <p className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+              <Sparkles className="w-4 h-4 text-[var(--app-secondary)]" aria-hidden="true" />
+              <span>Animasi Latar Belakang</span>
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {BACKGROUND_ANIMATIONS.map((anim) => {
+                const active = (themeDraft.backgroundAnimation || 'none') === anim.id;
+                return (
+                  <button
+                    key={anim.id}
+                    type="button"
+                    disabled={!canCustomizeTheme}
+                    data-testid={`school-anim-${anim.id}`}
+                    onClick={() =>
+                      setThemeDraft((prev) => ({ ...prev, backgroundAnimation: anim.id }))
+                    }
+                    className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                      active
+                        ? 'border-slate-900 bg-slate-50 ring-2 ring-slate-900/15'
+                        : 'border-slate-200 bg-white hover:border-slate-300'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold text-slate-900">{anim.label}</span>
+                      {active && <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" aria-hidden="true" />}
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">{anim.description}</p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
         {/* Live Preview Bar + Save Theme Button */}
         <div className="pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-center gap-3">
             <div
               className="px-4 py-2 rounded-xl text-white text-xs font-bold flex items-center gap-2"
-              style={{ backgroundColor: themeDraft.primaryColor }}
+              style={{
+                backgroundColor: themeDraft.primaryColor,
+                fontFamily: APP_FONTS.find((f) => f.id === themeDraft.fontFamily)?.cssFamily,
+              }}
             >
               <span
                 className="w-2.5 h-2.5 rounded-full"
                 style={{ backgroundColor: themeDraft.accentColor }}
               />
-              <span>Pratinjau Warna Tema</span>
+              <span>Pratinjau Warna &amp; Font Tema</span>
             </div>
           </div>
 
@@ -943,12 +1181,18 @@ export function ElectionSettingsPanel({
             type="button"
             disabled={isSavingTheme}
             onClick={handleSaveTheme}
+            data-testid="school-save-theme-btn"
             className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-[var(--app-primary)] hover:bg-[var(--app-secondary)] disabled:opacity-75 text-white text-sm font-bold transition-colors cursor-pointer"
           >
             {isSavingTheme ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
                 <span>Menyimpan Tema...</span>
+              </>
+            ) : !canCustomizeTheme ? (
+              <>
+                <Lock className="w-4 h-4" aria-hidden="true" />
+                <span>Buka Mode Pro untuk Kustomisasi</span>
               </>
             ) : (
               <>
@@ -969,12 +1213,13 @@ export function ElectionSettingsPanel({
           <AlertTriangle className="w-6 h-6 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
           <div>
             <h2 className="text-base font-extrabold text-rose-950">
-              Reset Data Perolehan Suara (Darurat)
+              Reset Data Pemilihan Sekolah ({settings.schoolName})
             </h2>
             <p className="text-xs text-rose-800 mt-1 leading-relaxed max-w-xl">
-              Gunakan fitur ini sebelum hari pemilihan dimulai untuk mengosongkan seluruh perolehan
-              suara kandidat menjadi 0 dan mereset status memilih seluruh DPT menjadi &ldquo;Belum
-              Memilih&rdquo;.
+              Gunakan fitur ini untuk mengosongkan perolehan suara kandidat menjadi 0 dan mereset
+              status memilih seluruh DPT menjadi &ldquo;Belum Memilih&rdquo;. Reset ini{' '}
+              <strong>hanya berlaku untuk data {settings.schoolName}</strong> dan tidak memengaruhi
+              data sekolah lain.
             </p>
           </div>
         </div>
@@ -988,7 +1233,7 @@ export function ElectionSettingsPanel({
           className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0"
         >
           <RotateCcw className="w-4 h-4" aria-hidden="true" />
-          <span>Reset Suara</span>
+          <span>Reset Suara Sekolah</span>
         </button>
       </div>
       </div>
@@ -1005,7 +1250,7 @@ export function ElectionSettingsPanel({
           <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full overflow-hidden shadow-2xl">
             <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-rose-50">
               <h3 id="reset-modal-title" className="text-base font-extrabold text-rose-900">
-                Konfirmasi Reset Data Pemilihan
+                Reset Data: {settings.schoolName}
               </h3>
               <button
                 type="button"
@@ -1019,8 +1264,9 @@ export function ElectionSettingsPanel({
 
             <form onSubmit={handleConfirmReset} className="p-6 space-y-4">
               <p className="text-sm text-slate-700 leading-relaxed">
-                Tindakan ini akan mengosongkan seluruh suara masuk Paslon dan mereset status semua
-                pemilih di DPT menjadi belum memilih. Data DPT dan kandidat tidak dihapus.
+                Tindakan ini hanya mengosongkan seluruh suara masuk Paslon dan mereset status DPT
+                untuk <strong>{settings.schoolName}</strong> menjadi belum memilih. Data sekolah
+                lain, daftar DPT, dan kandidat tidak dihapus.
               </p>
 
               <div>

@@ -103,7 +103,10 @@ test('generateAdminQrDataUrl and buildAdminQrDownloadFilename generate valid PNG
   assert.ok(dataUrl.length > 200);
 
   const filename = buildAdminQrDownloadFilename(superAdmin);
-  assert.equal(filename, `QR_Login_${superAdmin.role}_${superAdmin.username.toLowerCase()}.png`);
+  assert.equal(
+    filename,
+    `QR_Login_${superAdmin.role === 'SUPERADMIN' ? 'Admin_Sekolah' : 'Panitia'}_${superAdmin.username.toLowerCase()}.png`
+  );
 });
 
 test('shouldResumePersistentCamera returns true only when desiredActive is true and camera permission is granted', () => {

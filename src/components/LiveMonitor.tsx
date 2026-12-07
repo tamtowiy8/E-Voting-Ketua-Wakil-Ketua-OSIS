@@ -23,6 +23,7 @@ import {
   unlockMonitorAudio,
 } from '../utils/soundEffects';
 import { useFullscreen } from '../utils/useFullscreen';
+import { AnimatedBackground } from './AnimatedBackground';
 import { CandidateImage } from './CandidateImage';
 
 interface LiveMonitorProps {
@@ -124,21 +125,22 @@ export function LiveMonitor({ db, summaryOverride, onToggleSecretMode, onBack }:
   });
 
   return (
-    <div className="h-screen overflow-hidden bg-[var(--app-bg)] text-slate-900 flex flex-col">
+    <div className="relative h-screen overflow-hidden bg-[var(--app-bg)] text-slate-900 flex flex-col">
+      <AnimatedBackground animation={db.settings.theme?.backgroundAnimation} />
       {/* Top Bar (Stationary Menu Bar) */}
-      <header className="bg-[var(--app-primary)] text-white border-b border-white/10 shrink-0 z-30">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-4 min-w-0">
+      <header className="relative bg-[var(--app-primary)] text-white border-b border-white/10 shrink-0 z-30">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 min-h-16 py-2 flex items-center justify-between gap-2 sm:gap-4">
+          <div className="flex items-center gap-2 sm:gap-4 min-w-0 flex-1">
             <button
               type="button"
               onClick={onBack}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <ArrowLeft className="w-4 h-4" aria-hidden="true" />
               <span>Kembali</span>
             </button>
-            <div className="min-w-0">
-              <h1 className="text-base sm:text-lg font-extrabold truncate">
+            <div className="min-w-0 hidden sm:block">
+              <h1 className="text-sm sm:text-lg font-extrabold truncate">
                 Live Monitor Quick Count
               </h1>
               <p className="text-xs text-slate-300 truncate hidden sm:block">
@@ -147,10 +149,10 @@ export function LiveMonitor({ db, summaryOverride, onToggleSecretMode, onBack }:
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
             {/* Real-time LIVE indicator */}
             <div
-              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 text-xs font-mono font-bold"
+              className="inline-flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 rounded-lg bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 text-xs font-mono font-bold shrink-0"
               title="Sinkronisasi realtime lintas perangkat aktif"
             >
               <span className="relative flex h-2.5 w-2.5">
@@ -172,7 +174,7 @@ export function LiveMonitor({ db, summaryOverride, onToggleSecretMode, onBack }:
                   ? 'Efek suara koin aktif setiap ada suara masuk'
                   : 'Efek suara dibisukan (klik untuk aktifkan)'
               }
-              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-lg text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 soundEnabled
                   ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-400/30'
                   : 'bg-white/10 hover:bg-white/20 text-slate-300'
@@ -194,7 +196,9 @@ export function LiveMonitor({ db, summaryOverride, onToggleSecretMode, onBack }:
             <button
               type="button"
               onClick={onToggleSecretMode}
-              className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              aria-label={isSecret ? 'Tampilkan Hasil' : 'Sembunyikan Hasil'}
+              title={isSecret ? 'Tampilkan Hasil' : 'Sembunyikan Hasil'}
+              className={`inline-flex items-center gap-2 px-2.5 sm:px-3.5 py-2 rounded-lg text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 isSecret
                   ? 'bg-amber-500 text-slate-950 hover:bg-amber-400'
                   : 'bg-white/10 hover:bg-white/20 text-white'
@@ -203,12 +207,12 @@ export function LiveMonitor({ db, summaryOverride, onToggleSecretMode, onBack }:
               {isSecret ? (
                 <>
                   <Eye className="w-4 h-4" aria-hidden="true" />
-                  <span>Tampilkan Hasil</span>
+                  <span className="hidden sm:inline">Tampilkan Hasil</span>
                 </>
               ) : (
                 <>
                   <EyeOff className="w-4 h-4" aria-hidden="true" />
-                  <span>Sembunyikan Hasil</span>
+                  <span className="hidden sm:inline">Sembunyikan Hasil</span>
                 </>
               )}
             </button>
@@ -241,7 +245,7 @@ export function LiveMonitor({ db, summaryOverride, onToggleSecretMode, onBack }:
         </div>
       </header>
 
-      <div data-page-scroller="true" className="flex-1 min-h-0 overflow-y-auto">
+      <div data-page-scroller="true" className="relative z-10 flex-1 min-h-0 overflow-y-auto">
         <main className="max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
         {/* Top Participation KPIs */}
         <section aria-label="Ringkasan Partisipasi Pemilih" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">

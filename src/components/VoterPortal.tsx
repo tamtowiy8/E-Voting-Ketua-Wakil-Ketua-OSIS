@@ -11,19 +11,27 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import type { Candidate, ElectionSettings, VoteReceipt, Voter } from '../types/evoting';
+import type {
+  BackgroundAnimationId,
+  Candidate,
+  ElectionSettings,
+  VoteReceipt,
+  Voter,
+} from '../types/evoting';
 import {
   prefetchMaleVoice,
   speakMaleVoice,
   unlockSpeechAndAudio,
   VOTER_SAVED_VOICE_TEXT,
 } from '../utils/voiceNarrator';
+import { AnimatedBackground } from './AnimatedBackground';
 import { CandidateImage } from './CandidateImage';
 
 interface VoterPortalProps {
   voter: Voter;
   candidates: Candidate[];
   settings: ElectionSettings;
+  backgroundAnimation?: BackgroundAnimationId;
   onCastVote: (candidateId: string) => Promise<VoteReceipt | null> | VoteReceipt | null;
   onLogout: () => void;
 }
@@ -32,6 +40,7 @@ export function VoterPortal({
   voter,
   candidates,
   settings,
+  backgroundAnimation,
   onCastVote,
   onLogout,
 }: VoterPortalProps) {
@@ -177,9 +186,10 @@ export function VoterPortal({
   }
 
   return (
-    <div className="h-screen overflow-hidden bg-[var(--app-bg)] flex flex-col">
+    <div className="relative h-screen overflow-hidden bg-[var(--app-bg)] flex flex-col">
+      <AnimatedBackground animation={backgroundAnimation ?? settings.theme?.backgroundAnimation} />
       {/* Top Bar (Stationary Menu Bar) */}
-      <header className="bg-white border-b border-slate-200 shrink-0 z-30">
+      <header className="relative bg-white/95 backdrop-blur-xs border-b border-slate-200 shrink-0 z-30">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <Vote className="w-6 h-6 text-[var(--app-primary)] shrink-0" aria-hidden="true" />
@@ -207,7 +217,7 @@ export function VoterPortal({
         </div>
       </header>
 
-      <div data-page-scroller="true" className="flex-1 min-h-0 overflow-y-auto">
+      <div data-page-scroller="true" className="relative z-10 flex-1 min-h-0 overflow-y-auto">
         <main className="max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8">
         {/* Voter Profile Strip */}
         <section

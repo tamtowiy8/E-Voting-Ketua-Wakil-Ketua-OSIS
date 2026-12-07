@@ -1,30 +1,42 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
-import { Loader2, RefreshCw, Vote } from 'lucide-react';
+import { Loader2, RefreshCw, ShieldCheck, Vote } from 'lucide-react';
 
 interface LoadingOverlayProps {
   visible: boolean;
   label?: string;
+  eyebrow?: string;
+  subtitle?: string;
   variant?: 'card' | 'fullscreen';
   schoolName?: string;
   logoUrl?: string;
+  isPlatformContext?: boolean;
   durationMs?: number;
 }
 
 export function LoadingOverlay({
   visible,
   label = 'Memproses...',
+  eyebrow = 'MEMUAT ULANG SISTEM',
+  subtitle,
   variant = 'card',
   schoolName = 'SMA Negeri 1 Kabun',
   logoUrl,
+  isPlatformContext = false,
   durationMs = 3000,
 }: LoadingOverlayProps) {
   const [logoError, setLogoError] = useState(false);
 
+  useEffect(() => {
+    setLogoError(false);
+  }, [logoUrl, visible]);
+
   if (!visible) return null;
 
   if (variant === 'fullscreen') {
-    const durationSec = Math.max(0.5, durationMs / 1000);
+    const durationSec = Math.max(0.45, durationMs / 1000);
+    const resolvedSubtitle = subtitle || `Menyegarkan seluruh halaman ${schoolName}...`;
+
     return (
       <motion.div
         initial={{ opacity: 0 }}
@@ -43,7 +55,7 @@ export function LoadingOverlay({
         />
 
         <div className="relative z-10 flex flex-col items-center text-center max-w-md w-full">
-          {/* Animated orbital spinner around school emblem */}
+          {/* Animated orbital spinner around emblem */}
           <div className="relative w-28 h-28 flex items-center justify-center mb-7">
             <motion.div
               aria-hidden="true"
@@ -62,8 +74,14 @@ export function LoadingOverlay({
                 <img
                   src={logoUrl}
                   alt={`Logo ${schoolName}`}
+                  referrerPolicy="no-referrer"
                   onError={() => setLogoError(true)}
                   className="w-full h-full object-contain"
+                />
+              ) : isPlatformContext ? (
+                <ShieldCheck
+                  className="w-8 h-8 text-[var(--app-primary,#0F1E3D)]"
+                  aria-hidden="true"
                 />
               ) : (
                 <Vote className="w-8 h-8 text-[var(--app-primary,#0F1E3D)]" aria-hidden="true" />
@@ -73,19 +91,15 @@ export function LoadingOverlay({
 
           <div className="inline-flex items-center gap-2 text-xs font-mono font-bold tracking-[0.22em] uppercase text-[var(--app-accent,#FBBF24)] mb-2">
             <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-            <span>MEMUAT ULANG SISTEM</span>
+            <span>{eyebrow}</span>
           </div>
 
-          <h2 className="text-xl sm:text-2xl font-extrabold tracking-tight text-white">
-            {label}
-          </h2>
-          <p className="text-xs sm:text-sm text-slate-300 mt-1.5">
-            Menyegarkan seluruh halaman {schoolName}...
-          </p>
+          <h2 className="text-xl sm:text-2xl font-extrabold tracking-tight text-white">{label}</h2>
+          <p className="text-xs sm:text-sm text-slate-300 mt-1.5">{resolvedSubtitle}</p>
 
-          {/* 3-Second Animated Progress Bar */}
           <div className="mt-7 w-full max-w-xs h-2 rounded-full bg-white/15 overflow-hidden">
             <motion.div
+              key={`${eyebrow}-${label}-${durationMs}`}
               initial={{ width: '0%' }}
               animate={{ width: '100%' }}
               transition={{ duration: durationSec, ease: 'easeInOut' }}
@@ -93,7 +107,7 @@ export function LoadingOverlay({
             />
           </div>
           <p className="text-[11px] font-mono text-slate-300 mt-2.5 tabular-nums">
-            Sinkronisasi tampilan selesai dalam beberapa detik...
+            Mohon tunggu sebentar...
           </p>
         </div>
       </motion.div>

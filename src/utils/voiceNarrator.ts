@@ -461,12 +461,33 @@ async function speakViaBrowserSpeechSynthesis(
 
     try {
       synth.speak(utterance);
-      // Fallback timer in case headless/platform speech engine starts silently without firing onstart promptly
+      // Fallback timer: defer to first user gesture if browser silently suppressed autoplay before interaction
       window.setTimeout(() => {
-        if (!resolved && seq === speakRequestSeq) {
-          emitOnce('played');
-          done('speech');
+        if (resolved || seq !== speakRequestSeq) return;
+        const navWithActivation =
+          typeof navigator !== 'undefined'
+            ? (navigator as Navigator & { userActivation?: { hasBeenActive?: boolean } })
+            : null;
+        const missingGestureActivation = Boolean(
+          navWithActivation &&
+            navWithActivation.userActivation &&
+            !navWithActivation.userActivation.hasBeenActive
+        );
+        if (allowDeferredOnGesture && missingGestureActivation && !synth.speaking) {
+          try {
+            synth.cancel();
+          } catch {
+            // Ignore cancel errors
+          }
+          emitOnce('deferred');
+          scheduleReplayOnFirstGesture(() => {
+            void speakMaleVoice(text, { interrupt: true, allowDeferredOnGesture: false });
+          });
+          done('deferred');
+          return;
         }
+        emitOnce('played');
+        done('speech');
       }, 300);
     } catch {
       if (activeUtterance === utterance) {

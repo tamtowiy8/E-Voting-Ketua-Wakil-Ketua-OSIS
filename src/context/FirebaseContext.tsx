@@ -75,11 +75,12 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
       setAccessToken(nextToken);
       setAuthReady(true);
       if (!nextUser) {
-        setCloudSummary(null);
         const cooldown = isQuotaCooldownActive(loadQuotaCooldownUntil());
         setQuotaExceeded(cooldown);
-        setSyncStatus(cooldown ? 'error' : 'idle');
-        setSyncError(cooldown ? formatFirestoreErrorMessage('resource-exhausted') : null);
+        if (cooldown) {
+          setSyncStatus('error');
+          setSyncError(formatFirestoreErrorMessage('resource-exhausted'));
+        }
       }
     });
 
@@ -127,12 +128,12 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
     await googleSignOut();
     setUser(null);
     setAccessToken(null);
-    setCloudSummary(null);
     const cooldown = isQuotaCooldownActive(loadQuotaCooldownUntil());
     setQuotaExceeded(cooldown);
-    setSyncStatus(cooldown ? 'error' : 'idle');
-    setLastCloudSyncAt(null);
-    setSyncError(cooldown ? formatFirestoreErrorMessage('resource-exhausted') : null);
+    if (cooldown) {
+      setSyncStatus('error');
+      setSyncError(formatFirestoreErrorMessage('resource-exhausted'));
+    }
   };
 
   const needsGoogleAuth = !user || !accessToken;

@@ -1,6 +1,7 @@
 import QRCode from 'qrcode';
 import type { AdminUser } from '../types/evoting.ts';
 import { encodeAdminQrPayload } from './electionLogic.ts';
+import { formatAdminRoleLabel } from './schoolRegistry.ts';
 
 export async function generateAdminQrDataUrl(
   admin: Pick<AdminUser, 'id' | 'qrToken'>
@@ -85,7 +86,7 @@ export async function renderAdminQrCardPngDataUrl(
 
   ctx.fillStyle = admin.role === 'SUPERADMIN' ? '#B45309' : '#1E3A5F';
   ctx.font = 'bold 15px monospace';
-  ctx.fillText(`${admin.role}  ·  @${admin.username}`, width / 2, 534);
+  ctx.fillText(`${formatAdminRoleLabel(admin.role)}  ·  @${admin.username}`, width / 2, 534);
 
   ctx.fillStyle = '#475569';
   ctx.font = '13px sans-serif';
@@ -103,5 +104,6 @@ export function buildAdminQrDownloadFilename(
   admin: Pick<AdminUser, 'username' | 'role'>
 ): string {
   const cleanUser = admin.username.replace(/[^a-zA-Z0-9_-]/g, '_').toLowerCase() || 'panitia';
-  return `QR_Login_${admin.role}_${cleanUser}.png`;
+  const roleTag = admin.role === 'SUPERADMIN' ? 'Admin_Sekolah' : 'Panitia';
+  return `QR_Login_${roleTag}_${cleanUser}.png`;
 }

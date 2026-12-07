@@ -1,4 +1,9 @@
-import type { ThemeConfig, ThemeSurface } from '../types/evoting.ts';
+import type {
+  AppFontId,
+  BackgroundAnimationId,
+  ThemeConfig,
+  ThemeSurface,
+} from '../types/evoting.ts';
 
 export interface ThemePreset {
   id: string;
@@ -58,22 +63,102 @@ export const THEME_SURFACES: { id: ThemeSurface; label: string; bgHex: string; c
   { id: 'cool', label: 'Abu Sejuk', bgHex: '#EFF4F9', cardHex: '#FFFFFF' },
 ];
 
+export const APP_FONTS: {
+  id: AppFontId;
+  label: string;
+  description: string;
+  cssFamily: string;
+}[] = [
+  {
+    id: 'plus-jakarta',
+    label: 'Plus Jakarta Sans',
+    description: 'Modern geometris & formal pendidikan (Default)',
+    cssFamily: '"Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif',
+  },
+  {
+    id: 'outfit',
+    label: 'Outfit',
+    description: 'Bersih, tegas, dan berkarakter kontemporer',
+    cssFamily: '"Outfit", ui-sans-serif, system-ui, sans-serif',
+  },
+  {
+    id: 'manrope',
+    label: 'Manrope',
+    description: 'Presisi tinggi dan nyaman dibaca di dasbor',
+    cssFamily: '"Manrope", ui-sans-serif, system-ui, sans-serif',
+  },
+  {
+    id: 'dm-sans',
+    label: 'DM Sans',
+    description: 'Ringkas, ramah, dan seimbang di layar mobile',
+    cssFamily: '"DM Sans", ui-sans-serif, system-ui, sans-serif',
+  },
+  {
+    id: 'playfair',
+    label: 'Playfair Display',
+    description: 'Editorial klasik berwibawa untuk acara resmi',
+    cssFamily: '"Playfair Display", Georgia, serif',
+  },
+];
+
+export const BACKGROUND_ANIMATIONS: {
+  id: BackgroundAnimationId;
+  label: string;
+  description: string;
+}[] = [
+  {
+    id: 'none',
+    label: 'Statis Bersih',
+    description: 'Tanpa animasi latar belakang (hemat baterai)',
+  },
+  {
+    id: 'aurora',
+    label: 'Aurora Halus',
+    description: 'Gradasi cahaya lembut sesuai warna tema sekolah',
+  },
+  {
+    id: 'grid',
+    label: 'Kisi Geometris',
+    description: 'Pola garis arsitektural bergerak perlahan',
+  },
+  {
+    id: 'particles',
+    label: 'Partikel Mengambang',
+    description: 'Titik cahaya elegan yang melayang tenang',
+  },
+];
+
 export const DEFAULT_THEME: ThemeConfig = {
   presetId: 'navy',
   primaryColor: '#0F1E3D',
   secondaryColor: '#1E3A5F',
   accentColor: '#D97706',
   surfaceMode: 'light',
+  fontFamily: 'plus-jakarta',
+  backgroundAnimation: 'none',
 };
+
+export function resolveFontCss(fontId?: AppFontId): string {
+  const found = APP_FONTS.find((f) => f.id === fontId);
+  return found ? found.cssFamily : APP_FONTS[0].cssFamily;
+}
 
 export function resolveTheme(theme?: ThemeConfig): ThemeConfig {
   if (!theme) return DEFAULT_THEME;
+  const fontValid = APP_FONTS.some((f) => f.id === theme.fontFamily)
+    ? theme.fontFamily!
+    : DEFAULT_THEME.fontFamily!;
+  const animValid = BACKGROUND_ANIMATIONS.some((a) => a.id === theme.backgroundAnimation)
+    ? theme.backgroundAnimation!
+    : DEFAULT_THEME.backgroundAnimation!;
   return {
     presetId: theme.presetId || DEFAULT_THEME.presetId,
     primaryColor: theme.primaryColor || DEFAULT_THEME.primaryColor,
     secondaryColor: theme.secondaryColor || DEFAULT_THEME.secondaryColor,
     accentColor: theme.accentColor || DEFAULT_THEME.accentColor,
     surfaceMode: theme.surfaceMode || DEFAULT_THEME.surfaceMode,
+    fontFamily: fontValid,
+    backgroundAnimation: animValid,
   };
 }
 
@@ -88,4 +173,6 @@ export function applyThemeToDocument(theme?: ThemeConfig): void {
   root.style.setProperty('--app-accent', resolved.accentColor);
   root.style.setProperty('--app-bg', surface.bgHex);
   root.style.setProperty('--app-surface', surface.cardHex);
+  root.style.setProperty('--app-font', resolveFontCss(resolved.fontFamily));
+  root.setAttribute('data-bg-animation', resolved.backgroundAnimation || 'none');
 }

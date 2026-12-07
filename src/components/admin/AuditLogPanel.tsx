@@ -1,5 +1,6 @@
 import { History } from 'lucide-react';
 import type { AuditLogEntry } from '../../types/evoting';
+import { formatAdminRoleLabel } from '../../utils/schoolRegistry';
 
 interface AuditLogPanelProps {
   logs: AuditLogEntry[];
@@ -51,7 +52,9 @@ export function AuditLogPanel({ logs }: AuditLogPanelProps) {
                       <p className="font-semibold text-slate-900 text-xs sm:text-sm">
                         {log.actorName}
                       </p>
-                      <p className="text-[11px] font-mono text-slate-500">{log.actorRole}</p>
+                      <p className="text-[11px] font-mono text-slate-500">
+                        {formatAdminRoleLabel(log.actorRole)}
+                      </p>
                     </td>
                     <td className="py-3 px-4 font-mono text-xs font-bold text-[#1E3A5F] whitespace-nowrap">
                       {log.action}

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AdminLoginPage } from './components/AdminLoginPage';
+import { AdminLoginPage, type AdminLoginInitialMode } from './components/AdminLoginPage';
 import { AdminPanel } from './components/AdminPanel';
 import { FirestoreErrorBoundary } from './components/FirestoreErrorBoundary';
 import { LiveMonitor } from './components/LiveMonitor';
@@ -9,25 +9,30 @@ import { ScrollToTopButton } from './components/ScrollToTopButton';
 import { SplashIntro } from './components/SplashIntro';
 import { ToastContainer } from './components/ToastContainer';
 import { VoterPortal } from './components/VoterPortal';
+import { ProDemoOfferModal } from './components/admin/ProDemoOfferModal';
+import { ProUpgradeModal } from './components/admin/ProUpgradeModal';
 import { FirebaseProvider, useFirebaseAuth } from './context/FirebaseContext';
 import { SEED_TIMESTAMP } from './data/seedData';
 import {
-  castVoteTransactionInFirestore,
-  deleteVotersBatchFromFirestore,
-  fetchCandidatesOnceFromFirestore,
-  fetchVotersLimitedFromFirestore,
-  importCsvVotersToFirestore,
-  subscribeElectionWorkspace,
-  syncSingleVoterToFirestore,
-  syncSummaryAndCandidatesToFirestore,
-  upsertVotersBatchToFirestore,
-  verifyVoterLoginInFirestore,
+  CLIENT_DEVICE_SESSION_ID,
+  publishHybridSyncSignal,
+  SHARED_WORKSPACE_OWNER_ID,
+  subscribeHybridSyncSignal,
 } from './services/firebaseClient';
 import type {
   AdminUser,
   Candidate,
+  ChatSenderRole,
   DatabaseState,
   ElectionSettings,
+  MasterPlatformSettings,
+  ProPackage,
+  ProPaymentMethod,
+  ProUpgradeRequest,
+  SchoolAccount,
+  SchoolPlanTier,
+  SchoolStatus,
+  SupportChatMessage,
   ToastMessage,
   VoteReceipt,
   Voter,
@@ -36,10 +41,10 @@ import {
   addAuditLog,
   applyVoterEditInState,
   castVoteInState,
-  DPT_DISPLAY_LIMIT,
   generateId,
-  getVoterDocIdFromNis,
+  isAdditionalVoter,
   resetElectionData,
+  type AdminPanelTab,
   type VoterEditPayload,
 } from './utils/electionLogic';
 import {
@@ -55,31 +60,92 @@ import {
 } from './utils/gasClient';
 import { isValidGasWebAppUrl } from './utils/gasGenerator';
 import {
+  mergeHybridDeltaIntoDb,
+  mergeProPackagesDelta,
+  mergeProPaymentMethodsDelta,
+  mergeProRequestsDelta,
+  mergeSchoolsDelta,
+  mergeSupportMessagesDelta,
+  shouldPullFromSignal,
+} from './utils/hybridSyncLogic';
+import {
+  CANONICAL_DEFAULT_SCHOOL_ID,
+  canSchoolLogin,
+  createInitialSchoolDatabase,
+  DEFAULT_SCHOOL_LOGO,
+  filterPanitiaForSchoolAdmin,
+  isMasterAdminUser,
+  MASTER_ADMIN_EMAIL,
+  mergeSchoolRegistries,
+  resolvePlatformLogoUrl,
+  transitionSchoolStatus,
+  verifySchoolPanelPassword,
+} from './utils/schoolRegistry';
+import { DEFAULT_GAS_WEB_APP_URL } from './utils/startupSyncConfig';
+import {
+  apiAdminQrLogin,
   apiCastVote,
+  apiClaimProDemo,
+  apiDeleteSchool,
+  apiDismissProDemo,
   apiEditVoter,
+  apiExpireProToReguler,
+  apiFetchHybridSync,
   apiFetchLatestState,
   apiLogAdminLogin,
+  apiLookupVoter,
+  apiMarkChatRead,
+  apiMarkProNotificationsRead,
+  apiRegisterSchool,
   apiResetElection,
   apiRestoreDatabase,
+  apiReviewProRequest,
+  apiSchoolLogin,
+  apiSendChatMessage,
+  apiSetSchoolPlan,
+  apiSubmitProRequest,
   apiToggleSecretMode,
   apiUpdateAdmins,
   apiUpdateCandidates,
+  apiUpdateMasterSettings,
+  apiUpdateSchoolStatus,
   apiUpdateSettings,
   apiUpdateVoters,
+  ACTIVE_SCHOOL_ID_KEY,
+  apiUpsertProConfig,
   clearAdminSession,
+  getSchoolStorageKey,
   hasExpressBackend,
   initServerSync,
+  isLocalSyncMutationInFlight,
+  loadActiveSchoolId,
   loadAdminSession,
   loadDatabase,
+  loadMasterPlatformSettings,
+  loadProPackagesCache,
+  loadProPaymentMethodsCache,
+  loadProRequestsCache,
+  loadSchoolsRegistry,
+  loadSupportMessagesCache,
   normalizeDatabase,
   probeServerBackend,
+  saveActiveSchoolId,
   saveAdminSession,
   saveDatabase,
+  saveMasterPlatformSettings,
+  saveProPackagesCache,
+  saveProPaymentMethodsCache,
+  saveProRequestsCache,
+  saveSchoolsRegistry,
+  saveSupportMessagesCache,
+  SCHOOL_REGISTRY_EVENT,
   subscribeDatabaseChanges,
+  type HybridSyncResponse,
 } from './utils/storage';
 import {
   createOfflineReceipt,
   enqueuePendingOfflineVote,
+  filterOfflineVotesBySchool,
   hasVoterPendingOfflineVote,
   isOfflineOrNetworkFailure,
   isOfflineVoteCompleted,
@@ -91,11 +157,22 @@ import {
 } from './utils/offlineVoteQueue';
 import {
   clearPersistedAdminTab,
-  loadPersistedPublicMonitor,
   loadProjectorMode,
   savePersistedPublicMonitor,
   shouldSkipSplashForProjector,
 } from './utils/projectorMode';
+import {
+  activatePaidProInSchool,
+  activateProDemoInSchool,
+  checkAndApplyProExpiration,
+  dismissProDemoInSchool,
+  enforceRegulerElectionSettings,
+  getSchoolEntitlements,
+  resolveEffectiveSchoolBranding,
+  shouldPromptProDemo,
+  validateCandidateUpdateEntitlement,
+  validateVoterUpdateEntitlement,
+} from './utils/subscriptionLogic';
 import {
   applyVoteDeltaToCloudSummary,
   buildOptimisticCloudSummary,
@@ -103,7 +180,7 @@ import {
   resolveEffectiveSummaryOverride,
   resolveGasSyncAction,
 } from './utils/syncArbitration';
-import { applyThemeToDocument, resolveTheme } from './utils/theme';
+import { applyThemeToDocument, DEFAULT_THEME, resolveTheme } from './utils/theme';
 import {
   buildWelcomeVoiceText,
   prefetchMaleVoice,
@@ -111,6 +188,16 @@ import {
 } from './utils/voiceNarrator';
 
 type ActiveView = 'LOGIN' | 'ADMIN_LOGIN' | 'VOTER' | 'ADMIN' | 'MONITOR';
+
+interface TransitionOverlayState {
+  label: string;
+  eyebrow: string;
+  subtitle: string;
+  schoolName: string;
+  logoUrl?: string;
+  isPlatformContext: boolean;
+  durationMs: number;
+}
 
 export default function App() {
   return (
@@ -124,21 +211,31 @@ export default function App() {
 
 function AppContent() {
   const [initialAdminSession] = useState(() => loadAdminSession());
-  const [db, setDb] = useState<DatabaseState>(() => loadDatabase());
+  const [activeSchoolId, setActiveSchoolId] = useState<string>(
+    () => initialAdminSession?.schoolId || loadActiveSchoolId()
+  );
+  const [schools, setSchools] = useState<SchoolAccount[]>(() => loadSchoolsRegistry());
+  const [masterSettings, setMasterSettings] = useState<MasterPlatformSettings>(() =>
+    loadMasterPlatformSettings()
+  );
+  const [adminLoginInitialMode, setAdminLoginInitialMode] =
+    useState<AdminLoginInitialMode>('LOGIN');
+  const [db, setDb] = useState<DatabaseState>(() =>
+    loadDatabase(initialAdminSession?.schoolId || loadActiveSchoolId())
+  );
   const [showIntro, setShowIntro] = useState(
     () =>
       typeof window !== 'undefined' &&
-      !shouldSkipSplashForProjector(window.location.search, loadProjectorMode())
+      !shouldSkipSplashForProjector(
+        window.location.search,
+        Boolean(initialAdminSession) && loadProjectorMode()
+      )
   );
   const [view, setView] = useState<ActiveView>(() =>
-    initialAdminSession
-      ? initialAdminSession.view
-      : loadPersistedPublicMonitor()
-        ? 'MONITOR'
-        : 'LOGIN'
+    initialAdminSession ? initialAdminSession.view : 'ADMIN_LOGIN'
   );
   const [previousViewBeforeMonitor, setPreviousViewBeforeMonitor] = useState<ActiveView>(() =>
-    initialAdminSession?.previousViewBeforeMonitor || 'LOGIN'
+    initialAdminSession?.previousViewBeforeMonitor || 'ADMIN_LOGIN'
   );
   const [activeVoterId, setActiveVoterId] = useState<string | null>(null);
   const [activeVoterSnapshot, setActiveVoterSnapshot] = useState<Voter | null>(null);
@@ -149,7 +246,8 @@ function AppContent() {
     initialAdminSession ? initialAdminSession.adminSnapshot : null
   );
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
-  const [logoutLoadingLabel, setLogoutLoadingLabel] = useState<string | null>(null);
+  const [transitionOverlay, setTransitionOverlay] = useState<TransitionOverlayState | null>(null);
+  const transitionTimerRef = useRef<number | null>(null);
   const [isRefreshingApp, setIsRefreshingApp] = useState(false);
   const refreshTimerRef = useRef<number | null>(null);
   const [localMutationCounter, setLocalMutationCounter] = useState(0);
@@ -157,6 +255,24 @@ function AppContent() {
   const [pendingOfflineVotes, setPendingOfflineVotes] = useState<PendingOfflineVote[]>(() =>
     loadPendingOfflineVotes()
   );
+  const [proPackages, setProPackages] = useState<ProPackage[]>(() => loadProPackagesCache());
+  const [proPaymentMethods, setProPaymentMethods] = useState<ProPaymentMethod[]>(() =>
+    loadProPaymentMethodsCache()
+  );
+  const [proRequests, setProRequests] = useState<ProUpgradeRequest[]>(() => loadProRequestsCache());
+  const [supportMessages, setSupportMessages] = useState<SupportChatMessage[]>(() =>
+    loadSupportMessagesCache()
+  );
+  const [proUpgradePrompt, setProUpgradePrompt] = useState<{
+    isOpen: boolean;
+    featureName: string;
+    description: string;
+    customOpenPro?: () => void;
+  } | null>(null);
+  const [externalAdminTabRequest, setExternalAdminTabRequest] = useState<{
+    tab: AdminPanelTab;
+    nonce: number;
+  } | null>(null);
 
   const {
     user,
@@ -169,20 +285,32 @@ function AppContent() {
     setQuotaExceeded,
     cloudSummary,
     setCloudSummary,
+    signOutGoogle,
   } = useFirebaseAuth();
 
+  const activeSchoolIdRef = useRef(activeSchoolId);
+  activeSchoolIdRef.current = activeSchoolId;
   const dbRef = useRef(db);
   dbRef.current = db;
+  const userRef = useRef(user);
+  userRef.current = user;
+  const cloudSummaryRef = useRef(cloudSummary);
+  cloudSummaryRef.current = cloudSummary;
   const quotaExceededRef = useRef(quotaExceeded);
   quotaExceededRef.current = quotaExceeded;
   const pendingOfflineVotesRef = useRef(pendingOfflineVotes);
   pendingOfflineVotesRef.current = pendingOfflineVotes;
   const flushingQueueRef = useRef<boolean>(false);
-  const lastSyncedTsRef = useRef<number>(0);
-  const lastPulledTsRef = useRef<number>(0);
+  const lastHybridSyncTimeRef = useRef<string | null>(null);
+  const lastPulledSignalMsRef = useRef<number>(0);
   const syncInFlightRef = useRef<boolean>(false);
   const quotaNotifiedRef = useRef<boolean>(false);
-  const initialCandidatesFetchedUidRef = useRef<string | null>(null);
+  const activeAdminRoleRef = useRef<string | null>(
+    initialAdminSession ? initialAdminSession.adminSnapshot.role : null
+  );
+  activeAdminRoleRef.current = activeAdminId
+    ? (db.admins.find((a) => a.id === activeAdminId) || adminSnapshot)?.role || null
+    : null;
 
   const notify = useCallback(
     (type: 'success' | 'error' | 'info', title: string, description?: string) => {
@@ -229,31 +357,279 @@ function AppContent() {
   );
 
   useEffect(() => {
-    applyThemeToDocument(db.settings.theme);
-  }, [db.settings.theme]);
-
-  useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'instant' });
     savePersistedPublicMonitor(view === 'MONITOR');
   }, [view]);
 
-  // Subscribe to LocalStorage changes across same-device tabs, offline queue updates, AND cross-device server SSE/polling
+  // Subscribe to LocalStorage changes, offline queue updates, school registry, AND cross-device server SSE/polling
   useEffect(() => {
+    const schoolId = activeSchoolId;
     const unsubQueue = subscribeOfflineVoteQueue((nextQueue) => {
       setPendingOfflineVotes(nextQueue);
     });
     const unsubStorage = subscribeDatabaseChanges((nextDb) => {
-      setDb(reconcilePendingVotesIntoDb(nextDb, loadPendingOfflineVotes()));
-    });
+      setDb(
+        reconcilePendingVotesIntoDb(
+          nextDb,
+          filterOfflineVotesBySchool(loadPendingOfflineVotes(), schoolId)
+        )
+      );
+    }, schoolId);
     const unsubServer = initServerSync((remoteDb) => {
-      setDb(reconcilePendingVotesIntoDb(remoteDb, loadPendingOfflineVotes()));
-    });
+      setDb(
+        reconcilePendingVotesIntoDb(
+          remoteDb,
+          filterOfflineVotesBySchool(loadPendingOfflineVotes(), schoolId)
+        )
+      );
+    }, schoolId);
+
+    const handleRegistryEvent = (e: Event) => {
+      const custom = e as CustomEvent<SchoolAccount[]>;
+      setSchools(custom.detail || loadSchoolsRegistry());
+    };
+    window.addEventListener(SCHOOL_REGISTRY_EVENT, handleRegistryEvent);
+
     return () => {
       unsubQueue();
       unsubStorage();
       unsubServer();
+      window.removeEventListener(SCHOOL_REGISTRY_EVENT, handleRegistryEvent);
     };
-  }, []);
+  }, [activeSchoolId]);
+
+  const activeRole = activeAdminId
+    ? (db.admins.find((a) => a.id === activeAdminId) || adminSnapshot)?.role
+    : undefined;
+
+  const applyHybridSyncPayload = useCallback(
+    (payload: HybridSyncResponse | null | undefined, requestedSchoolId: string) => {
+      if (!payload || !payload.ok) return;
+      if (payload.schoolId && payload.schoolId !== requestedSchoolId) return;
+
+      if (payload.masterSettings) {
+        const currentLocal = loadMasterPlatformSettings();
+        const localTs = Date.parse(currentLocal.updatedAt || '') || 0;
+        const remoteTs = Date.parse(payload.masterSettings.updatedAt || '') || 0;
+        if (remoteTs >= localTs || localTs === 0) {
+          setMasterSettings(saveMasterPlatformSettings(payload.masterSettings));
+        }
+      }
+
+      let nextSyncedSchools: SchoolAccount[] | null = null;
+      if (payload.fullSync && Array.isArray(payload.schools)) {
+        const localBefore = loadSchoolsRegistry();
+        const serverIds = new Set(payload.schools.map((s) => s.id));
+        const preservedLocal = localBefore.filter((s) => serverIds.has(s.id));
+        const syncedSchools = saveSchoolsRegistry(
+          mergeSchoolRegistries(preservedLocal, payload.schools)
+        );
+        setSchools(syncedSchools);
+        nextSyncedSchools = syncedSchools;
+      } else if (
+        (payload.schools && payload.schools.length > 0) ||
+        (payload.deletedSchoolIds && payload.deletedSchoolIds.length > 0)
+      ) {
+        const mergedSchools = saveSchoolsRegistry(
+          mergeSchoolsDelta(
+            loadSchoolsRegistry(),
+            payload.schools || [],
+            payload.deletedSchoolIds || []
+          )
+        );
+        setSchools(mergedSchools);
+        nextSyncedSchools = mergedSchools;
+      }
+
+      if (
+        nextSyncedSchools &&
+        nextSyncedSchools.length > 0 &&
+        !nextSyncedSchools.some((s) => s.id === activeSchoolIdRef.current) &&
+        (!activeAdminRoleRef.current || activeAdminRoleRef.current === 'MASTER_ADMIN')
+      ) {
+        const fallback =
+          nextSyncedSchools.find((s) => s.status === 'verified') || nextSyncedSchools[0];
+        if (fallback && fallback.id !== activeSchoolIdRef.current) {
+          const cleanFallback = saveActiveSchoolId(fallback.id);
+          lastHybridSyncTimeRef.current = null;
+          setActiveVoterId(null);
+          setActiveVoterSnapshot(null);
+          setCloudSummary(null);
+          setDb(loadDatabase(cleanFallback));
+          setActiveSchoolId(cleanFallback);
+          return;
+        }
+      }
+
+      if (
+        (payload.proPackages && payload.proPackages.length > 0) ||
+        (payload.deletedProPackageIds && payload.deletedProPackageIds.length > 0)
+      ) {
+        const mergedPkgs = saveProPackagesCache(
+          mergeProPackagesDelta(
+            loadProPackagesCache(),
+            payload.proPackages || [],
+            payload.deletedProPackageIds || []
+          )
+        );
+        setProPackages(mergedPkgs);
+      }
+
+      if (
+        (payload.proPaymentMethods && payload.proPaymentMethods.length > 0) ||
+        (payload.deletedProPaymentMethodIds && payload.deletedProPaymentMethodIds.length > 0)
+      ) {
+        const mergedMethods = saveProPaymentMethodsCache(
+          mergeProPaymentMethodsDelta(
+            loadProPaymentMethodsCache(),
+            payload.proPaymentMethods || [],
+            payload.deletedProPaymentMethodIds || []
+          )
+        );
+        setProPaymentMethods(mergedMethods);
+      }
+
+      if (payload.proRequests && payload.proRequests.length > 0) {
+        const mergedReqs = saveProRequestsCache(
+          mergeProRequestsDelta(loadProRequestsCache(), payload.proRequests)
+        );
+        setProRequests(mergedReqs);
+      }
+
+      if (payload.supportMessages && payload.supportMessages.length > 0) {
+        const mergedMsgs = saveSupportMessagesCache(
+          mergeSupportMessagesDelta(loadSupportMessagesCache(), payload.supportMessages)
+        );
+        setSupportMessages(mergedMsgs);
+      }
+
+      const schoolQueue = filterOfflineVotesBySchool(
+        loadPendingOfflineVotes(),
+        requestedSchoolId
+      );
+
+      if (payload.fullSync && payload.db) {
+        const normalized = reconcilePendingVotesIntoDb(
+          normalizeDatabase(payload.db, requestedSchoolId),
+          schoolQueue
+        );
+        const saved = saveDatabase(normalized, true, requestedSchoolId);
+        if (requestedSchoolId === activeSchoolIdRef.current) {
+          setDb(saved);
+          setCloudSummary(buildOptimisticCloudSummary(saved, SHARED_WORKSPACE_OWNER_ID));
+        }
+      } else if (payload.delta) {
+        const currentLocal = dbRef.current.schoolId === requestedSchoolId
+          ? dbRef.current
+          : loadDatabase(requestedSchoolId);
+        const merged = mergeHybridDeltaIntoDb(currentLocal, payload.delta);
+        const reconciled = reconcilePendingVotesIntoDb(merged, schoolQueue);
+        if (JSON.stringify(reconciled) !== JSON.stringify(currentLocal)) {
+          const saved = saveDatabase(reconciled, true, requestedSchoolId);
+          if (requestedSchoolId === activeSchoolIdRef.current) {
+            setDb(saved);
+            setCloudSummary(buildOptimisticCloudSummary(saved, SHARED_WORKSPACE_OWNER_ID));
+          }
+        }
+      }
+
+      if (payload.syncTimestamp) {
+        lastHybridSyncTimeRef.current = payload.syncTimestamp;
+      }
+      setLastCloudSyncAt(Date.now());
+      setSyncStatus('synced');
+      setSyncError(null);
+    },
+    [setCloudSummary, setLastCloudSyncAt, setSyncError, setSyncStatus]
+  );
+
+  const emitHybridSignalAfterMutation = useCallback(
+    async (syncTimestamp?: string) => {
+      if (syncTimestamp) {
+        lastHybridSyncTimeRef.current = syncTimestamp;
+      }
+      if (!autoSyncEnabled || quotaExceededRef.current) return;
+      try {
+        await publishHybridSyncSignal(CLIENT_DEVICE_SESSION_ID);
+        setLastCloudSyncAt(Date.now());
+        setSyncStatus('synced');
+        setSyncError(null);
+      } catch (err) {
+        handleCloudSyncFailure(err);
+      }
+    },
+    [autoSyncEnabled, handleCloudSyncFailure, setLastCloudSyncAt, setSyncError, setSyncStatus]
+  );
+
+  const pullIncrementalHybridSync = useCallback(
+    async (schoolId: string = activeSchoolIdRef.current) => {
+      if (syncInFlightRef.current || isLocalSyncMutationInFlight()) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      syncInFlightRef.current = true;
+      try {
+        const payload = await apiFetchHybridSync(schoolId, lastHybridSyncTimeRef.current);
+        if (schoolId === activeSchoolIdRef.current) {
+          applyHybridSyncPayload(payload, schoolId);
+        }
+      } finally {
+        syncInFlightRef.current = false;
+      }
+    },
+    [applyHybridSyncPayload]
+  );
+
+  // 1. Initial Full Sync from Cloud SQL PostgreSQL via /.netlify/functions/sync on startup / school switch
+  useEffect(() => {
+    const schoolId = activeSchoolId;
+    let active = true;
+    lastHybridSyncTimeRef.current = null;
+
+    void (async () => {
+      await probeServerBackend();
+      if (!active || schoolId !== activeSchoolIdRef.current) return;
+      setSyncStatus('syncing');
+      const payload = await apiFetchHybridSync(schoolId);
+      if (!active || schoolId !== activeSchoolIdRef.current) return;
+      if (payload?.ok) {
+        applyHybridSyncPayload(payload, schoolId);
+      } else {
+        setSyncStatus('idle');
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [activeSchoolId, activeRole, applyHybridSyncPayload, setSyncStatus]);
+
+  // 2. Real-Time Hybrid Signal Listener: listen ONLY to Firestore `sync_signals/global`
+  useEffect(() => {
+    if (!authReady || !autoSyncEnabled || quotaExceeded) return;
+
+    const unsub = subscribeHybridSyncSignal(
+      (signal) => {
+        if (
+          shouldPullFromSignal({
+            incomingUpdatedBy: signal.updatedBy,
+            localSessionId: CLIENT_DEVICE_SESSION_ID,
+            incomingLastUpdatedMs: signal.lastUpdatedMs,
+            lastPulledSignalMs: lastPulledSignalMsRef.current,
+            hasPendingWrites: signal.hasPendingWrites,
+          })
+        ) {
+          lastPulledSignalMsRef.current = signal.lastUpdatedMs;
+          void pullIncrementalHybridSync(activeSchoolIdRef.current);
+        }
+      },
+      (err) => {
+        handleCloudSyncFailure(err);
+      }
+    );
+
+    return () => {
+      unsub();
+    };
+  }, [authReady, autoSyncEnabled, quotaExceeded, pullIncrementalHybridSync, handleCloudSyncFailure]);
 
   const flushOfflineVotes = useCallback(async () => {
     if (flushingQueueRef.current) return;
@@ -267,70 +643,42 @@ function AppContent() {
       const hasServer = hasExpressBackend() || (await probeServerBackend());
       const remainingQueue: PendingOfflineVote[] = [];
       let completedCount = 0;
-      let serverProgressCount = 0;
+      let latestSyncTimestamp: string | undefined;
 
       for (const item of currentQueue) {
+        const itemSchoolId = item.schoolId || CANONICAL_DEFAULT_SCHOOL_ID;
         let syncedServer = item.syncedServer;
         let syncedFirestore = item.syncedFirestore;
         let lastError = item.lastError;
 
         if (!syncedServer) {
-          if (!hasServer) {
-            syncedServer = true;
-          } else {
-            const serverRes = await apiCastVote(item.voterId, item.candidateId);
-            if (serverRes !== null) {
-              if (serverRes.ok) {
-                syncedServer = true;
-                lastError = undefined;
-                serverProgressCount += 1;
-              } else if (
-                serverRes.error &&
-                /sudah menggunakan hak suara|tidak ditemukan/i.test(serverRes.error)
-              ) {
-                syncedServer = true;
-                lastError = undefined;
-              } else {
-                lastError = serverRes.error || 'Gagal menyinkronkan suara ke server.';
-              }
-            }
-          }
-        }
-
-        if (user && !quotaExceededRef.current && !syncedFirestore) {
-          try {
-            const txRes = await castVoteTransactionInFirestore(
-              user,
-              item.voterSnapshot,
-              item.candidateId,
-              item.votedAt
-            );
-            syncedFirestore = true;
-            lastError = undefined;
-            lastPulledTsRef.current = txRes.clientUpdatedAt;
-            setLastCloudSyncAt(Date.now());
-            setSyncStatus('synced');
-            setSyncError(null);
-          } catch (cloudErr) {
-            const msg = cloudErr instanceof Error ? cloudErr.message : String(cloudErr);
-            if (/sudah menggunakan hak suara|tidak ditemukan di firestore|belum tersedia/i.test(msg)) {
+          const serverRes = await apiCastVote(item.voterId, item.candidateId, itemSchoolId);
+          if (serverRes !== null) {
+            if (serverRes.ok) {
+              syncedServer = true;
               syncedFirestore = true;
               lastError = undefined;
-              if (/tidak ditemukan di firestore|belum tersedia/i.test(msg)) {
-                void syncSummaryAndCandidatesToFirestore(user, loadDatabase()).catch(() => {});
-              }
-            } else if (isFirestoreQuotaError(cloudErr)) {
-              handleCloudSyncFailure(cloudErr);
-              lastError = 'Kuota Firestore penuh sementara.';
+              latestSyncTimestamp = serverRes.syncTimestamp || latestSyncTimestamp;
+            } else if (
+              serverRes.error &&
+              /sudah menggunakan hak suara|tidak ditemukan/i.test(serverRes.error)
+            ) {
+              syncedServer = true;
+              syncedFirestore = true;
+              lastError = undefined;
             } else {
-              lastError = msg;
+              lastError = serverRes.error || 'Gagal menyinkronkan suara ke Cloud SQL.';
             }
+          } else {
+            lastError = 'Backend sinkronisasi sedang tidak dapat dijangkau.';
           }
+        } else {
+          syncedFirestore = true;
         }
 
-        const requireFirestore = Boolean(user);
         const updatedItem: PendingOfflineVote = {
           ...item,
+          schoolId: itemSchoolId,
           syncedServer,
           syncedFirestore,
           attempts: item.attempts + 1,
@@ -338,7 +686,7 @@ function AppContent() {
           lastError,
         };
 
-        if (isOfflineVoteCompleted(updatedItem, requireFirestore, hasServer)) {
+        if (isOfflineVoteCompleted(updatedItem, false, hasServer)) {
           completedCount += 1;
         } else {
           remainingQueue.push(updatedItem);
@@ -348,33 +696,39 @@ function AppContent() {
       savePendingOfflineVotes(remainingQueue);
       setPendingOfflineVotes(remainingQueue);
 
-      if (completedCount > 0 || serverProgressCount > 0) {
-        const latestServerDb = hasServer ? await apiFetchLatestState() : null;
+      if (completedCount > 0) {
+        const curSchoolId = activeSchoolIdRef.current;
+        const latestServerDb = await apiFetchLatestState(curSchoolId);
         if (latestServerDb) {
-          setDb(reconcilePendingVotesIntoDb(latestServerDb, remainingQueue));
+          const reconciled = reconcilePendingVotesIntoDb(
+            latestServerDb,
+            filterOfflineVotesBySchool(remainingQueue, curSchoolId)
+          );
+          setDb(reconciled);
+          setCloudSummary(buildOptimisticCloudSummary(reconciled, SHARED_WORKSPACE_OWNER_ID));
         }
-        const syncedTotal = completedCount > 0 ? completedCount : serverProgressCount;
+        await emitHybridSignalAfterMutation(latestSyncTimestamp);
         notifyRef.current(
           'success',
           'Sinkronisasi Offline Berhasil',
-          hasServer
-            ? `${syncedTotal} suara yang tersimpan offline telah otomatis dikirim ke server.`
-            : `${syncedTotal} suara yang tersimpan offline telah otomatis disinkronkan ke cloud.`
+          `${completedCount} suara yang tersimpan offline telah otomatis disimpan ke Cloud SQL.`
         );
       }
     } finally {
       flushingQueueRef.current = false;
     }
-  }, [user, setLastCloudSyncAt, setSyncStatus, setSyncError, handleCloudSyncFailure]);
+  }, [emitHybridSignalAfterMutation, setCloudSummary]);
 
   // Automatic flush triggers when internet connection returns or app becomes active
   useEffect(() => {
     const handleOnline = () => {
       void flushOfflineVotes();
+      void pullIncrementalHybridSync(activeSchoolIdRef.current);
     };
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
         void flushOfflineVotes();
+        void pullIncrementalHybridSync(activeSchoolIdRef.current);
       }
     };
 
@@ -387,9 +741,9 @@ function AppContent() {
       window.removeEventListener('focus', handleOnline);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [flushOfflineVotes]);
+  }, [flushOfflineVotes, pullIncrementalHybridSync]);
 
-  // Periodic retry while pending offline votes exist (no polling when queue is empty)
+  // Periodic retry while pending offline votes exist
   useEffect(() => {
     if (pendingOfflineVotes.length === 0) return;
     void flushOfflineVotes();
@@ -399,200 +753,12 @@ function AppContent() {
     return () => window.clearInterval(timer);
   }, [pendingOfflineVotes.length, authReady, user, quotaExceeded, flushOfflineVotes]);
 
-  // 1. Real-time Count: subscribe ONLY to the 1 summary document `elections/{electionId}` (NO voters/votes collection snapshot!)
-  useEffect(() => {
-    if (!authReady || !user || quotaExceeded) {
-      setCloudSummary(null);
-      if (!authReady || !user) {
-        initialCandidatesFetchedUidRef.current = null;
-      }
-      return;
-    }
-
-    const unsub = subscribeElectionWorkspace(
-      user,
-      (summary) => {
-        if (!summary) {
-          setCloudSummary(null);
-          return;
-        }
-
-        const incomingTs =
-          typeof summary.clientUpdatedAt === 'number' && Number.isFinite(summary.clientUpdatedAt)
-            ? summary.clientUpdatedAt
-            : 0;
-        const localTs = dbRef.current.lastUpdated;
-
-        // Ignore stale cloud snapshots when local state is strictly newer
-        if (localTs !== SEED_TIMESTAMP && incomingTs > 0 && incomingTs < localTs) {
-          return;
-        }
-
-        setCloudSummary(summary);
-        setSyncStatus('synced');
-        setLastCloudSyncAt(Date.now());
-        setSyncError(null);
-
-        const remoteIsNewer =
-          (localTs === SEED_TIMESTAMP && incomingTs > 0) || incomingTs > localTs;
-
-        if (
-          autoSyncEnabled &&
-          !syncInFlightRef.current &&
-          !quotaExceededRef.current &&
-          remoteIsNewer &&
-          incomingTs !== lastPulledTsRef.current &&
-          incomingTs !== lastSyncedTsRef.current
-        ) {
-          const queueSnapshot = loadPendingOfflineVotes();
-          const merged = reconcilePendingVotesIntoDb(
-            mergeSummaryIntoDb(dbRef.current, summary, queueSnapshot, resolveTheme),
-            queueSnapshot
-          );
-          lastPulledTsRef.current = merged.lastUpdated;
-          lastSyncedTsRef.current = merged.lastUpdated;
-          const saved = saveDatabase(merged, true);
-          setDb(saved);
-        }
-      },
-      (err) => {
-        handleCloudSyncFailure(err);
-      }
-    );
-
-    return () => unsub();
-  }, [
-    authReady,
-    user,
-    autoSyncEnabled,
-    quotaExceeded,
-    setCloudSummary,
-    setSyncStatus,
-    setLastCloudSyncAt,
-    setSyncError,
-    handleCloudSyncFailure,
-  ]);
-
-  // 2. Fetch candidate list ONCE with getDocs (no onSnapshot on candidates) & max 20 voters only if local voters are empty
-  useEffect(() => {
-    if (!authReady || !user || quotaExceeded) return;
-    if (initialCandidatesFetchedUidRef.current === user.uid) return;
-    initialCandidatesFetchedUidRef.current = user.uid;
-
-    void (async () => {
-      try {
-        const remoteCandidates = await fetchCandidatesOnceFromFirestore(user, dbRef.current.candidates);
-        let nextDb = dbRef.current;
-        let changed = false;
-
-        if (
-          remoteCandidates.length > 0 &&
-          JSON.stringify(remoteCandidates) !== JSON.stringify(nextDb.candidates)
-        ) {
-          nextDb = { ...nextDb, candidates: remoteCandidates };
-          changed = true;
-        }
-
-        if (nextDb.voters.length === 0) {
-          const limitedVoters = await fetchVotersLimitedFromFirestore(user, DPT_DISPLAY_LIMIT);
-          if (limitedVoters.length > 0) {
-            nextDb = { ...nextDb, voters: limitedVoters };
-            changed = true;
-          }
-        }
-
-        if (changed) {
-          const saved = saveDatabase(nextDb, true);
-          setDb(saved);
-        }
-      } catch (err) {
-        if (isFirestoreQuotaError(err)) {
-          handleCloudSyncFailure(err);
-        }
-      }
-    })();
-  }, [authReady, user, quotaExceeded, handleCloudSyncFailure]);
-
-  // 3. Fallback guard: only fetch candidate list ONCE per session if not yet loaded by Effect 2 (NO repeated reads per student login!)
-  useEffect(() => {
-    if (view !== 'VOTER' || !authReady || !user || quotaExceeded) return;
-    if (initialCandidatesFetchedUidRef.current === user.uid && dbRef.current.candidates.length > 0) {
-      return;
-    }
-    initialCandidatesFetchedUidRef.current = user.uid;
-    void (async () => {
-      try {
-        const remoteCandidates = await fetchCandidatesOnceFromFirestore(user, dbRef.current.candidates);
-        if (
-          remoteCandidates.length > 0 &&
-          JSON.stringify(remoteCandidates) !== JSON.stringify(dbRef.current.candidates)
-        ) {
-          const saved = saveDatabase({ ...dbRef.current, candidates: remoteCandidates }, true);
-          setDb(saved);
-        }
-      } catch (err) {
-        if (isFirestoreQuotaError(err)) {
-          handleCloudSyncFailure(err);
-        }
-      }
-    })();
-  }, [view, authReady, user, quotaExceeded, handleCloudSyncFailure]);
-
   const commitDb = useCallback((nextState: DatabaseState): DatabaseState => {
-    const saved = saveDatabase(nextState);
+    const saved = saveDatabase(nextState, false, activeSchoolIdRef.current);
     setDb(saved);
     setLocalMutationCounter((c) => c + 1);
     return saved;
   }, []);
-
-  // 4. Lightweight debounced push (ONLY summary doc + candidates, NEVER scanning all 999 voters)
-  useEffect(() => {
-    if (localMutationCounter <= 0 || !authReady || !user || !autoSyncEnabled || quotaExceeded) {
-      return;
-    }
-    if (
-      db.lastUpdated === lastSyncedTsRef.current ||
-      db.lastUpdated === lastPulledTsRef.current
-    ) {
-      return;
-    }
-
-    const timer = window.setTimeout(async () => {
-      if (!user || !autoSyncEnabled || syncInFlightRef.current || quotaExceededRef.current) return;
-      if (lastSyncedTsRef.current === dbRef.current.lastUpdated) {
-        setSyncStatus('synced');
-        return;
-      }
-      syncInFlightRef.current = true;
-      setSyncStatus('syncing');
-      try {
-        const res = await syncSummaryAndCandidatesToFirestore(user, dbRef.current);
-        lastSyncedTsRef.current = res.clientUpdatedAt;
-        setLastCloudSyncAt(Date.now());
-        setSyncStatus('synced');
-        setSyncError(null);
-        setQuotaExceeded(false);
-      } catch (err) {
-        handleCloudSyncFailure(err);
-      } finally {
-        syncInFlightRef.current = false;
-      }
-    }, 2000);
-
-    return () => window.clearTimeout(timer);
-  }, [
-    localMutationCounter,
-    db.lastUpdated,
-    authReady,
-    user,
-    autoSyncEnabled,
-    quotaExceeded,
-    setSyncStatus,
-    setLastCloudSyncAt,
-    setSyncError,
-    setQuotaExceeded,
-    handleCloudSyncFailure,
-  ]);
 
   const activeVoter = activeVoterId
     ? db.voters.find((v) => v.id === activeVoterId) || activeVoterSnapshot
@@ -604,6 +770,114 @@ function AppContent() {
     : null;
   const activeAdmin = activeAdminId ? matchedAdmin || adminSnapshot : null;
 
+  const activeSchool = schools.find((s) => s.id === activeSchoolId) || null;
+
+  useEffect(() => {
+    if (!activeAdmin || isMasterAdminUser(activeAdmin)) return;
+    if (
+      !activeSchool ||
+      activeSchool.status === 'suspended' ||
+      activeSchool.status === 'rejected'
+    ) {
+      const reason = activeSchool
+        ? canSchoolLogin(activeSchool).reason ||
+          'Akun sekolah ini telah dinonaktifkan oleh Master Admin.'
+        : 'Akun sekolah ini telah dihapus dari sistem oleh Master Admin.';
+      clearAdminSession();
+      clearPersistedAdminTab();
+      savePersistedPublicMonitor(false);
+      setActiveAdminId(null);
+      setAdminSnapshot(null);
+      setActiveVoterId(null);
+      setActiveVoterSnapshot(null);
+      setAdminLoginInitialMode('LOGIN');
+      setView('ADMIN_LOGIN');
+      notifyRef.current('error', 'Akses Akun Sekolah Dihentikan', reason);
+    }
+  }, [activeAdmin, activeSchool]);
+  const schoolEntitlements = getSchoolEntitlements(activeSchool);
+  const effectiveBranding = resolveEffectiveSchoolBranding(
+    activeSchool,
+    db.settings,
+    masterSettings
+  );
+  const effectiveDb: DatabaseState = {
+    ...db,
+    settings: {
+      ...db.settings,
+      schoolName: effectiveBranding.schoolName,
+      logoUrl: effectiveBranding.logoUrl,
+      voterLoginMode: schoolEntitlements.canUseQrLogin ? db.settings.voterLoginMode : 'NISN',
+      theme: schoolEntitlements.canCustomizeTheme
+        ? resolveTheme(db.settings.theme)
+        : { ...DEFAULT_THEME },
+    },
+  };
+
+  useEffect(() => {
+    const isMasterSession = Boolean(activeAdmin && isMasterAdminUser(activeAdmin));
+    const isUnauthenticatedAdminScreen =
+      !activeAdmin && view !== 'MONITOR' && !(view === 'VOTER' && Boolean(activeVoter));
+    const usePlatformTheme = view === 'ADMIN_LOGIN' || isMasterSession || isUnauthenticatedAdminScreen;
+    applyThemeToDocument(
+      usePlatformTheme ? resolveTheme(masterSettings.theme) : effectiveDb.settings.theme
+    );
+  }, [view, activeAdmin, activeVoter, masterSettings.theme, effectiveDb.settings.theme]);
+
+  const expiringProKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const runExpiryCheck = () => {
+      if (!activeSchool) return;
+      if (activeSchool.planTier !== 'PRO' && activeSchool.planTier !== 'PRO_DEMO') return;
+      const result = checkAndApplyProExpiration(activeSchool, dbRef.current.settings, masterSettings);
+      if (!result.expired || !result.nextSchool) return;
+
+      const dedupeKey = `${activeSchool.id}:${activeSchool.proExpiresAt || ''}`;
+      if (expiringProKeyRef.current === dedupeKey) return;
+      expiringProKeyRef.current = dedupeKey;
+
+      const updatedSchools = saveSchoolsRegistry(
+        loadSchoolsRegistry().map((s) => (s.id === activeSchool.id ? result.nextSchool! : s))
+      );
+      setSchools(updatedSchools);
+
+      const savedDb = saveDatabase(
+        { ...dbRef.current, settings: result.nextSettings },
+        true,
+        activeSchool.id
+      );
+      setDb(savedDb);
+
+      void apiExpireProToReguler(activeSchool.id).then((res) => {
+        if (res?.ok) {
+          void emitHybridSignalAfterMutation(res.syncTimestamp);
+        }
+      });
+
+      if (activeAdmin && !isMasterAdminUser(activeAdmin)) {
+        notifyRef.current(
+          'info',
+          'Masa Mode Pro Berakhir',
+          'Paket Mode Pro / Demo 2 Hari telah berakhir dan akun otomatis kembali ke Mode Reguler.'
+        );
+      }
+    };
+
+    runExpiryCheck();
+    const interval = window.setInterval(runExpiryCheck, 60000);
+    return () => window.clearInterval(interval);
+  }, [activeSchool, activeAdmin, masterSettings, emitHybridSignalAfterMutation]);
+
+  useEffect(() => {
+    if (
+      view === 'MONITOR' &&
+      !(activeAdmin && isMasterAdminUser(activeAdmin)) &&
+      !schoolEntitlements.canUseLiveMonitor
+    ) {
+      setView(activeAdmin ? 'LOGIN' : 'ADMIN_LOGIN');
+    }
+  }, [view, activeAdmin, schoolEntitlements.canUseLiveMonitor]);
+
   // Keep persisted admin session synchronized when view or admin details change
   useEffect(() => {
     if (matchedAdmin && matchedAdmin !== adminSnapshot) {
@@ -613,54 +887,338 @@ function AppContent() {
 
   useEffect(() => {
     if (!activeAdminId || !activeAdmin) return;
-    if (view === 'ADMIN' || view === 'MONITOR') {
+    if (view === 'LOGIN' || view === 'ADMIN' || view === 'MONITOR') {
       saveAdminSession({
         adminId: activeAdminId,
+        schoolId: activeSchoolId,
         adminSnapshot: activeAdmin,
         view,
         previousViewBeforeMonitor,
       });
     }
-  }, [activeAdminId, activeAdmin, view, previousViewBeforeMonitor]);
+  }, [activeAdminId, activeSchoolId, activeAdmin, view, previousViewBeforeMonitor]);
 
-  // 1-Read Firestore Voter Login Lookup (`getDoc(doc(..., 'voters', docId))`)
-  const handleCloudLookupVoter = useCallback(
-    async (nisInput: string) => {
-      if (!user || quotaExceededRef.current) return null;
-      return verifyVoterLoginInFirestore(user, nisInput);
+  const handleSwitchActiveSchool = useCallback(
+    (nextSchoolId: string) => {
+      const cleanId = saveActiveSchoolId(nextSchoolId);
+      if (cleanId === activeSchoolIdRef.current) return;
+      lastHybridSyncTimeRef.current = null;
+      setActiveVoterId(null);
+      setActiveVoterSnapshot(null);
+      setCloudSummary(null);
+      const nextDb = loadDatabase(cleanId);
+      setDb(nextDb);
+      setActiveSchoolId(cleanId);
     },
-    [user]
+    [setCloudSummary]
+  );
+
+  // Cloud SQL Voter Lookup via /.netlify/functions/sync?action=lookup-voter
+  const handleCloudLookupVoter = useCallback(async (nisInput: string) => {
+    return apiLookupVoter(nisInput, activeSchoolIdRef.current);
+  }, []);
+
+  const startTransitionOverlay = useCallback(
+    (overlay: TransitionOverlayState, onComplete: () => void) => {
+      if (transitionTimerRef.current !== null) {
+        window.clearTimeout(transitionTimerRef.current);
+        transitionTimerRef.current = null;
+      }
+      setTransitionOverlay(overlay);
+      transitionTimerRef.current = window.setTimeout(() => {
+        transitionTimerRef.current = null;
+        onComplete();
+        setTransitionOverlay(null);
+      }, overlay.durationMs);
+    },
+    []
   );
 
   const handleVoterLogin = (voter: Voter) => {
-    setActiveVoterId(voter.id);
-    setActiveVoterSnapshot(voter);
-    setView('VOTER');
+    const currentDb = dbRef.current;
+    const currentSchool = schools.find((s) => s.id === activeSchoolIdRef.current) || null;
+    const branding = resolveEffectiveSchoolBranding(currentSchool, currentDb.settings, masterSettings);
+    startTransitionOverlay(
+      {
+        label: 'Membuka Bilik Suara...',
+        eyebrow: 'AKSES PEMILIH TERVERIFIKASI',
+        subtitle: `Menyiapkan surat suara untuk ${voter.name}...`,
+        schoolName: branding.schoolName,
+        logoUrl: branding.logoUrl,
+        isPlatformContext: false,
+        durationMs: 600,
+      },
+      () => {
+        setActiveVoterId(voter.id);
+        setActiveVoterSnapshot(voter);
+        setView('VOTER');
+      }
+    );
   };
 
-  const handleAdminLogin = (admin: AdminUser) => {
-    const nextLogs = addAuditLog(
-      db.auditLogs,
-      admin.fullName,
-      admin.role,
-      'ADMIN_LOGIN',
-      `Login ke Panel Pengelola sebagai ${admin.role}.`
+  const handleAdminLogin = (admin: AdminUser, targetSchoolId?: string) => {
+    const resolvedSchoolId = targetSchoolId || activeSchoolIdRef.current;
+    const isMaster = admin.role === 'MASTER_ADMIN';
+    const targetDb = loadDatabase(resolvedSchoolId);
+    const targetSchool = schools.find((s) => s.id === resolvedSchoolId) || null;
+    const branding = resolveEffectiveSchoolBranding(targetSchool, targetDb.settings, masterSettings);
+    const platformLogo = resolvePlatformLogoUrl(masterSettings);
+    const targetTitle = isMaster
+      ? masterSettings.platformTitle || 'E-Voting OSIS Multi-Sekolah'
+      : branding.schoolName;
+
+    if (!isMaster) {
+      void prefetchMaleVoice(buildWelcomeVoiceText(branding.schoolName));
+    }
+
+    startTransitionOverlay(
+      {
+        label: isMaster ? 'Membuka Panel Master Admin...' : 'Masuk ke Halaman Pemilihan...',
+        eyebrow: 'MEMVERIFIKASI SESI MASUK',
+        subtitle: isMaster
+          ? 'Menyiapkan pusat kendali platform...'
+          : `Memuat portal ${branding.schoolName}...`,
+        schoolName: targetTitle,
+        logoUrl: isMaster ? platformLogo : branding.logoUrl,
+        isPlatformContext: isMaster,
+        durationMs: 1050,
+      },
+      () => {
+        if (targetSchoolId && targetSchoolId !== activeSchoolIdRef.current) {
+          handleSwitchActiveSchool(targetSchoolId);
+        }
+
+        if (!isMaster) {
+          const latestTargetDb = loadDatabase(resolvedSchoolId);
+          const nextLogs = addAuditLog(
+            latestTargetDb.auditLogs,
+            admin.fullName,
+            admin.role,
+            'ADMIN_LOGIN',
+            `Login ke halaman sekolah sebagai ${admin.role}.`
+          );
+          const saved = saveDatabase(
+            { ...latestTargetDb, auditLogs: nextLogs },
+            false,
+            resolvedSchoolId
+          );
+          setDb(saved);
+          setLocalMutationCounter((c) => c + 1);
+          void apiLogAdminLogin(
+            admin.fullName,
+            admin.role,
+            `Login ke halaman sekolah sebagai ${admin.role}.`,
+            resolvedSchoolId
+          ).then((res) => {
+            if (res?.ok) {
+              void emitHybridSignalAfterMutation(res.syncTimestamp);
+            }
+          });
+        }
+
+        const nextView: ActiveView = isMaster ? 'ADMIN' : 'LOGIN';
+        setActiveAdminId(admin.id);
+        setAdminSnapshot(admin);
+        setAdminLoginInitialMode('LOGIN');
+        setView(nextView);
+        saveAdminSession({
+          adminId: admin.id,
+          schoolId: resolvedSchoolId,
+          adminSnapshot: admin,
+          view: nextView,
+          previousViewBeforeMonitor: nextView,
+        });
+
+        if (!isMaster) {
+          void speakMaleVoice(buildWelcomeVoiceText(branding.schoolName), {
+            interrupt: true,
+            allowDeferredOnGesture: true,
+          });
+        }
+      }
     );
-    commitDb({ ...db, auditLogs: nextLogs });
-    setActiveAdminId(admin.id);
-    setAdminSnapshot(admin);
-    setView('ADMIN');
-    saveAdminSession({
-      adminId: admin.id,
-      adminSnapshot: admin,
-      view: 'ADMIN',
-      previousViewBeforeMonitor: 'ADMIN',
-    });
-    void apiLogAdminLogin(
-      admin.fullName,
-      admin.role,
-      `Login ke Panel Pengelola sebagai ${admin.role}.`
+  };
+
+  const handleRegisterSchool = async (school: SchoolAccount, initialAdmin: AdminUser) => {
+    const serverRes = await apiRegisterSchool(school, initialAdmin);
+    if (serverRes && !serverRes.ok) {
+      throw new Error(serverRes.error || 'Pendaftaran akun sekolah ditolak oleh server.');
+    }
+
+    const updatedSchools = saveSchoolsRegistry([...loadSchoolsRegistry(), school]);
+    setSchools(updatedSchools);
+
+    const initDb = createInitialSchoolDatabase(school, initialAdmin);
+    saveDatabase(initDb, true, school.id);
+
+    if (serverRes?.ok) {
+      void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    }
+  };
+
+  const handleVerifyAndOpenAdminPanel = async (
+    inputPassword: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const schoolId = activeSchoolIdRef.current;
+    const currentSchool = schools.find((s) => s.id === schoolId) || null;
+    const localCheck = verifySchoolPanelPassword(
+      inputPassword,
+      activeAdmin,
+      dbRef.current.admins,
+      currentSchool
     );
+
+    if (localCheck.ok) {
+      const matched = localCheck.matchedAdmin;
+      setActiveAdminId(matched.id);
+      setAdminSnapshot(matched);
+      setView('ADMIN');
+      saveAdminSession({
+        adminId: matched.id,
+        schoolId,
+        adminSnapshot: matched,
+        view: 'ADMIN',
+        previousViewBeforeMonitor: 'ADMIN',
+      });
+      return { ok: true };
+    }
+
+    const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+    if (isOnline && activeAdmin?.username && !isMasterAdminUser(activeAdmin)) {
+      try {
+        const serverRes = await apiSchoolLogin(activeAdmin.username, inputPassword, schoolId);
+        if (serverRes?.ok && serverRes.admin) {
+          setActiveAdminId(serverRes.admin.id);
+          setAdminSnapshot(serverRes.admin);
+          setView('ADMIN');
+          saveAdminSession({
+            adminId: serverRes.admin.id,
+            schoolId,
+            adminSnapshot: serverRes.admin,
+            view: 'ADMIN',
+            previousViewBeforeMonitor: 'ADMIN',
+          });
+          return { ok: true };
+        }
+      } catch {
+        // Ignore transient network failure
+      }
+    }
+
+    return { ok: false, error: localCheck.error };
+  };
+
+  const handleChangeSchoolStatus = async (
+    school: SchoolAccount,
+    nextStatus: SchoolStatus,
+    rejectionReason?: string
+  ) => {
+    const masterEmail = activeAdmin?.email || MASTER_ADMIN_EMAIL;
+    const updatedSchool = transitionSchoolStatus(school, nextStatus, masterEmail, rejectionReason);
+    const nextSchools = saveSchoolsRegistry(
+      loadSchoolsRegistry().map((s) => (s.id === school.id ? updatedSchool : s))
+    );
+    setSchools(nextSchools);
+
+    if (nextStatus === 'verified') {
+      const existingSchoolDb = loadDatabase(school.id);
+      saveDatabase(existingSchoolDb, true, school.id);
+    }
+
+    const serverRes = await apiUpdateSchoolStatus(school.id, nextStatus, masterEmail, rejectionReason);
+    if (serverRes?.ok) {
+      void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    }
+
+    const statusLabelMap: Record<SchoolStatus, string> = {
+      verified: 'Terverifikasi & Aktif',
+      rejected: 'Ditolak',
+      suspended: 'Dinonaktifkan',
+      pending: 'Menunggu Verifikasi',
+    };
+    notify(
+      nextStatus === 'verified' ? 'success' : 'info',
+      `Status Sekolah Diperbarui`,
+      `${school.schoolName} sekarang berstatus ${statusLabelMap[nextStatus]}.`
+    );
+  };
+
+  const handleDeleteSchool = async (school: SchoolAccount) => {
+    const masterEmail = activeAdmin?.email || MASTER_ADMIN_EMAIL;
+    const nextSchools = saveSchoolsRegistry(
+      loadSchoolsRegistry().filter((s) => s.id !== school.id)
+    );
+    setSchools(nextSchools);
+
+    const nextRequests = saveProRequestsCache(
+      loadProRequestsCache().filter((r) => r.schoolId !== school.id)
+    );
+    setProRequests(nextRequests);
+    const nextMsgs = saveSupportMessagesCache(
+      loadSupportMessagesCache().filter((m) => m.schoolId !== school.id)
+    );
+    setSupportMessages(nextMsgs);
+
+    try {
+      window.localStorage.removeItem(getSchoolStorageKey(school.id));
+    } catch {
+      // Ignore storage error
+    }
+
+    if (activeSchoolIdRef.current === school.id) {
+      const fallbackSchool =
+        nextSchools.find((s) => s.status === 'verified') || nextSchools[0] || null;
+      if (fallbackSchool) {
+        handleSwitchActiveSchool(fallbackSchool.id);
+      } else {
+        try {
+          window.localStorage.removeItem(ACTIVE_SCHOOL_ID_KEY);
+        } catch {
+          // Ignore storage error
+        }
+        lastHybridSyncTimeRef.current = null;
+        setActiveVoterId(null);
+        setActiveVoterSnapshot(null);
+        setCloudSummary(null);
+        setDb({
+          schoolId: school.id,
+          settings: {
+            schoolName: masterSettings.platformTitle || 'Belum Ada Sekolah Aktif',
+            academicYear: masterSettings.defaultAcademicYear || '2026/2027',
+            electionTitle: 'Pemilihan Ketua & Wakil Ketua OSIS',
+            logoUrl: DEFAULT_SCHOOL_LOGO,
+            isBoothOpen: false,
+            startTime: '2026-01-01T07:00',
+            endTime: '2027-12-31T17:00',
+            hideLiveResults: false,
+            voterLoginMode: 'NISN',
+            theme: { ...DEFAULT_THEME },
+          },
+          candidates: [],
+          voters: [],
+          admins: [],
+          auditLogs: [],
+          lastUpdated: Date.now(),
+        });
+      }
+    }
+
+    const serverRes = await apiDeleteSchool(school.id, masterEmail);
+    if (serverRes?.ok) {
+      void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    }
+    notify('info', 'Akun Sekolah Dihapus', `${school.schoolName} dihapus dari sistem.`);
+  };
+
+  const handleSaveMasterSettings = async (nextMasterSettings: MasterPlatformSettings) => {
+    const saved = saveMasterPlatformSettings(nextMasterSettings);
+    setMasterSettings(saved);
+    const masterEmail = activeAdmin?.email || MASTER_ADMIN_EMAIL;
+    const serverRes = await apiUpdateMasterSettings(saved, masterEmail);
+    if (serverRes?.ok) {
+      void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    }
+    notify('success', 'Pengaturan Master Disimpan', 'Kebijakan multi-sekolah diperbarui.');
   };
 
   const persistOfflineVote = useCallback(
@@ -671,7 +1229,8 @@ function AppContent() {
       flags: { syncedServer: boolean; syncedFirestore: boolean },
       errMsg?: string
     ): VoteReceipt => {
-      const latestDb = loadDatabase();
+      const schoolId = activeSchoolIdRef.current;
+      const latestDb = loadDatabase(schoolId);
       const nowIso = existingReceipt?.timestamp || new Date().toISOString();
       const baseVoterSnapshot: Voter = { ...voterObj, hasVoted: false };
 
@@ -704,6 +1263,7 @@ function AppContent() {
       const offlineReceipt: VoteReceipt = { ...receipt, offlinePending: true };
       const queueEntry: PendingOfflineVote = {
         id: generateId('offline_vote'),
+        schoolId,
         voterId: voterObj.id,
         voterSnapshot: baseVoterSnapshot,
         candidateId,
@@ -720,7 +1280,7 @@ function AppContent() {
       savePendingOfflineVotes(nextQueue);
       setPendingOfflineVotes(nextQueue);
 
-      const saved = saveDatabase(nextState);
+      const saved = saveDatabase(nextState, false, schoolId);
       setDb(saved);
       setActiveVoterSnapshot({
         ...voterObj,
@@ -736,17 +1296,18 @@ function AppContent() {
 
   const handleCastVote = async (candidateId: string): Promise<VoteReceipt | null> => {
     if (!activeVoterId) return null;
+    const schoolId = activeSchoolIdRef.current;
     const currentVoter = activeVoter;
-    const latestLocalDb = loadDatabase();
+    const latestLocalDb = loadDatabase(schoolId);
     const localVoterRecord = latestLocalDb.voters.find((v) => v.id === activeVoterId);
-    const voterExistsLocally = Boolean(localVoterRecord);
+    const targetVoter = localVoterRecord || currentVoter;
     const isBrowserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
-    const expressAvailable = isBrowserOffline ? hasExpressBackend() : await probeServerBackend();
+    const schoolOfflineVotes = filterOfflineVotesBySchool(pendingOfflineVotesRef.current, schoolId);
 
     if (
       hasVoterPendingOfflineVote(
-        pendingOfflineVotesRef.current,
-        currentVoter?.nis || '',
+        schoolOfflineVotes,
+        targetVoter?.nis || '',
         activeVoterId
       )
     ) {
@@ -758,287 +1319,72 @@ function AppContent() {
       return null;
     }
 
+    if (!targetVoter) {
+      notify('error', 'Pengiriman Suara Gagal', 'Data pemilih tidak ditemukan.');
+      return null;
+    }
+
+    if (localVoterRecord?.hasVoted) {
+      notify(
+        'error',
+        'Pengiriman Suara Gagal',
+        'Anda sudah menggunakan hak suara dan tidak dapat memilih ulang.'
+      );
+      return null;
+    }
+
     try {
-      // Case 1: Voter authenticated via 1-Read Firestore lookup without full local voters hydration
-      if (!voterExistsLocally && currentVoter) {
-        if (!isBrowserOffline && user && !quotaExceeded) {
-          const nowIso = new Date().toISOString();
-          syncInFlightRef.current = true;
-          setSyncStatus('syncing');
-          try {
-            const txRes = await castVoteTransactionInFirestore(user, currentVoter, candidateId, nowIso);
-            lastSyncedTsRef.current = txRes.clientUpdatedAt;
-            lastPulledTsRef.current = txRes.clientUpdatedAt;
-            setLastCloudSyncAt(Date.now());
-            setSyncStatus('synced');
-            setSyncError(null);
-
-            const updatedVoter: Voter = {
-              ...currentVoter,
-              hasVoted: true,
-              votedAt: nowIso,
-              votedCandidateId: candidateId,
-            };
-            setActiveVoterSnapshot(updatedVoter);
-            const latestDb = loadDatabase();
-            const hasVoterInLatest = latestDb.voters.some((v) => v.id === updatedVoter.id);
-            const nextVoters = hasVoterInLatest
-              ? latestDb.voters.map((v) => (v.id === updatedVoter.id ? updatedVoter : v))
-              : [...latestDb.voters, updatedVoter];
-            const nextCandidates = latestDb.candidates.map((c) =>
-              c.id === candidateId ? { ...c, votes: c.votes + 1 } : c
-            );
-            const saved = saveDatabase(
-              {
-                ...latestDb,
-                voters: nextVoters,
-                candidates: nextCandidates,
-                lastUpdated: txRes.clientUpdatedAt,
-              },
-              true
-            );
-            setDb(saved);
-            setCloudSummary((prev) =>
-              applyVoteDeltaToCloudSummary(prev, updatedVoter, candidateId, txRes.clientUpdatedAt)
-            );
-            setImmediateGasPushCounter((c) => c + 1);
-
-            const receipt: VoteReceipt = {
-              receiptCode: `VOT-${Math.random().toString(36).slice(2, 8).toUpperCase()}`,
-              timestamp: nowIso,
-              voterName: currentVoter.name,
-              voterNis: currentVoter.nis,
-              voterClass: currentVoter.kelas,
-            };
-            notify('success', 'Suara Tercatat', 'Terima kasih, suara sah Anda telah disimpan.');
-            return receipt;
-          } catch (cloudErr) {
-            const errMsg = cloudErr instanceof Error ? cloudErr.message : String(cloudErr);
-            if (isOfflineOrNetworkFailure(cloudErr, !isBrowserOffline) || isFirestoreQuotaError(cloudErr)) {
-              const offlineReceipt = persistOfflineVote(
-                currentVoter,
-                candidateId,
-                null,
-                { syncedServer: !expressAvailable, syncedFirestore: false },
-                errMsg
-              );
-              notify(
-                'info',
-                'Suara Tersimpan Offline',
-                'Koneksi terputus. Pilihan Anda disimpan di perangkat dan akan otomatis tersinkronisasi saat kembali online.'
-              );
-              return offlineReceipt;
-            }
-            throw cloudErr;
-          } finally {
-            syncInFlightRef.current = false;
-          }
-        }
-
-        const offlineReceipt = persistOfflineVote(
-          currentVoter,
-          candidateId,
-          null,
-          { syncedServer: !expressAvailable, syncedFirestore: false }
-        );
-        notify(
-          'info',
-          'Suara Tersimpan Offline',
-          'Perangkat sedang offline. Pilihan Anda disimpan di perangkat dan akan otomatis terkirim saat internet tersambung.'
-        );
-        return offlineReceipt;
-      }
-
-      // Case 2: Voter exists in local / Express database (plus atomic Firestore transaction when connected)
-      const targetVoter = localVoterRecord || currentVoter;
-      if (!targetVoter) {
-        throw new Error('Data pemilih tidak ditemukan.');
-      }
-      if (localVoterRecord?.hasVoted) {
-        notify(
-          'error',
-          'Pengiriman Suara Gagal',
-          'Anda sudah menggunakan hak suara dan tidak dapat memilih ulang.'
-        );
-        return null;
-      }
-
-      // Case 2A: Express server backend is active & online
-      if (expressAvailable && !isBrowserOffline) {
-        const serverRes = await apiCastVote(activeVoterId, candidateId);
+      // 1. Kirim suara ke Cloud SQL PostgreSQL via Netlify Function
+      if (!isBrowserOffline) {
+        const serverRes = await apiCastVote(activeVoterId, candidateId, schoolId);
         if (serverRes) {
+          const currentQueueForSchool = filterOfflineVotesBySchool(
+            loadPendingOfflineVotes(),
+            schoolId
+          );
           if (!serverRes.ok || !serverRes.receipt) {
             if (serverRes.db) {
-              setDb(reconcilePendingVotesIntoDb(serverRes.db, loadPendingOfflineVotes()));
+              const reconciled = reconcilePendingVotesIntoDb(serverRes.db, currentQueueForSchool);
+              setDb(reconciled);
+              setCloudSummary(buildOptimisticCloudSummary(reconciled, SHARED_WORKSPACE_OWNER_ID));
             }
             notify('error', 'Pengiriman Suara Gagal', serverRes.error || 'Gagal mengirim suara.');
             return null;
           }
 
           const reconciledDb = reconcilePendingVotesIntoDb(
-            serverRes.db || loadDatabase(),
-            loadPendingOfflineVotes()
+            serverRes.db || loadDatabase(schoolId),
+            currentQueueForSchool
           );
-          setDb(reconciledDb);
-          const nextLocalTs = reconciledDb.lastUpdated;
+          const saved = saveDatabase(reconciledDb, true, schoolId);
+          setDb(saved);
+          setCloudSummary(buildOptimisticCloudSummary(saved, SHARED_WORKSPACE_OWNER_ID));
+          setActiveVoterSnapshot({
+            ...targetVoter,
+            hasVoted: true,
+            votedAt: serverRes.receipt.timestamp,
+            votedCandidateId: candidateId,
+          });
           setLocalMutationCounter((c) => c + 1);
           setImmediateGasPushCounter((c) => c + 1);
-          setCloudSummary((prev) =>
-            prev
-              ? reconciledDb.voters.length >= (prev.totalDpt || 0)
-                ? buildOptimisticCloudSummary(reconciledDb, user?.uid)
-                : applyVoteDeltaToCloudSummary(prev, targetVoter, candidateId, nextLocalTs)
-              : prev
-          );
 
-          let cloudPending = false;
-          if (user && !quotaExceeded) {
-            lastSyncedTsRef.current = nextLocalTs;
-            syncInFlightRef.current = true;
-            try {
-              const txRes = await castVoteTransactionInFirestore(
-                user,
-                targetVoter,
-                candidateId,
-                serverRes.receipt.timestamp
-              );
-              lastSyncedTsRef.current = nextLocalTs;
-              lastPulledTsRef.current = txRes.clientUpdatedAt;
-              setLastCloudSyncAt(Date.now());
-              setSyncStatus('synced');
-            } catch (cloudErr) {
-              const msg = cloudErr instanceof Error ? cloudErr.message : String(cloudErr);
-              if (isFirestoreQuotaError(cloudErr)) {
-                handleCloudSyncFailure(cloudErr);
-                cloudPending = true;
-              } else if (isOfflineOrNetworkFailure(cloudErr, !isBrowserOffline)) {
-                cloudPending = true;
-              } else if (
-                !msg.includes('tidak ditemukan di Firestore') &&
-                !msg.includes('belum tersedia')
-              ) {
-                console.warn('Firestore transaction warning:', msg);
-              }
-            } finally {
-              syncInFlightRef.current = false;
-            }
-          }
-
-          if (cloudPending) {
-            const queuedReceipt = persistOfflineVote(
-              targetVoter,
-              candidateId,
-              serverRes.receipt,
-              { syncedServer: true, syncedFirestore: false }
-            );
-            notify(
-              'info',
-              'Suara Tersimpan & Antre Cloud',
-              'Suara tersimpan di server lokal dan akan otomatis tersinkron ke cloud saat internet tersambung.'
-            );
-            return queuedReceipt;
-          }
+          // 2. Setelah Cloud SQL berhasil merespons sukses, kirim sinyal `sync_signals/global` ke Firestore
+          void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
 
           notify('success', 'Suara Tercatat', 'Terima kasih, suara sah Anda telah disimpan.');
           return serverRes.receipt;
         }
       }
 
-      // Case 2B: Static Netlify hosting while online -> commit locally, push to Firestore & Apps Script Spreadsheet
-      if (!expressAvailable && !isBrowserOffline) {
-        const { nextState, receipt } = castVoteInState(latestLocalDb, targetVoter.id, candidateId);
-        const reconciledDb = reconcilePendingVotesIntoDb(nextState, loadPendingOfflineVotes());
-        const saved = saveDatabase(reconciledDb);
-        setDb(saved);
-        setLocalMutationCounter((c) => c + 1);
-        setImmediateGasPushCounter((c) => c + 1);
-        setCloudSummary((prev) =>
-          prev
-            ? saved.voters.length >= (prev.totalDpt || 0)
-              ? buildOptimisticCloudSummary(saved, user?.uid)
-              : applyVoteDeltaToCloudSummary(prev, targetVoter, candidateId, saved.lastUpdated)
-            : prev
-        );
-        setActiveVoterSnapshot({
-          ...targetVoter,
-          hasVoted: true,
-          votedAt: receipt.timestamp,
-          votedCandidateId: candidateId,
-        });
-
-        let cloudPending = false;
-        if (user && !quotaExceeded) {
-          lastSyncedTsRef.current = saved.lastUpdated;
-          syncInFlightRef.current = true;
-          setSyncStatus('syncing');
-          try {
-            const txRes = await castVoteTransactionInFirestore(
-              user,
-              targetVoter,
-              candidateId,
-              receipt.timestamp
-            );
-            lastSyncedTsRef.current = saved.lastUpdated;
-            lastPulledTsRef.current = txRes.clientUpdatedAt;
-            setLastCloudSyncAt(Date.now());
-            setSyncStatus('synced');
-            setSyncError(null);
-          } catch (cloudErr) {
-            const msg = cloudErr instanceof Error ? cloudErr.message : String(cloudErr);
-            if (isFirestoreQuotaError(cloudErr)) {
-              handleCloudSyncFailure(cloudErr);
-              cloudPending = true;
-            } else if (isOfflineOrNetworkFailure(cloudErr, true)) {
-              cloudPending = true;
-            } else if (
-              msg.includes('tidak ditemukan di Firestore') ||
-              msg.includes('belum tersedia')
-            ) {
-              try {
-                await syncSummaryAndCandidatesToFirestore(user, saved);
-                setLastCloudSyncAt(Date.now());
-                setSyncStatus('synced');
-                setSyncError(null);
-              } catch (summaryErr) {
-                if (isFirestoreQuotaError(summaryErr)) {
-                  handleCloudSyncFailure(summaryErr);
-                  cloudPending = true;
-                }
-              }
-            } else {
-              console.warn('Firestore transaction warning:', msg);
-            }
-          } finally {
-            syncInFlightRef.current = false;
-          }
-        }
-
-        if (cloudPending) {
-          const queuedReceipt = persistOfflineVote(
-            targetVoter,
-            candidateId,
-            receipt,
-            { syncedServer: true, syncedFirestore: false }
-          );
-          notify(
-            'info',
-            'Suara Tersimpan & Antre Cloud',
-            'Suara tersimpan di perangkat dan akan otomatis tersinkron ke Firebase saat kuota/koneksi tersedia.'
-          );
-          return queuedReceipt;
-        }
-
-        notify('success', 'Suara Tercatat', 'Terima kasih, suara sah Anda telah disimpan.');
-        return receipt;
-      }
-
-      // Case 2C: Network offline or Express server unreachable -> persist locally + queue for automatic online sync
+      // Fallback offline: simpan aman di antrean lokal hingga kembali online
       const offlineReceipt = persistOfflineVote(
         targetVoter,
         candidateId,
         null,
-        { syncedServer: !expressAvailable, syncedFirestore: false }
+        { syncedServer: false, syncedFirestore: false },
+        isBrowserOffline ? 'Perangkat sedang offline.' : 'Endpoint sinkronisasi tidak terjangkau.'
       );
+      setCloudSummary(buildOptimisticCloudSummary(loadDatabase(schoolId), SHARED_WORKSPACE_OWNER_ID));
       notify(
         'info',
         'Suara Tersimpan Offline',
@@ -1053,33 +1399,72 @@ function AppContent() {
   };
 
   const handleVoterLogout = useCallback(() => {
-    setLogoutLoadingLabel('Keluar dari Bilik Suara...');
-    window.setTimeout(() => {
-      setActiveVoterId(null);
-      setActiveVoterSnapshot(null);
-      setView('LOGIN');
-      setLogoutLoadingLabel(null);
-    }, 350);
-  }, []);
+    const currentDb = dbRef.current;
+    const currentSchool = schools.find((s) => s.id === activeSchoolIdRef.current) || null;
+    const branding = resolveEffectiveSchoolBranding(currentSchool, currentDb.settings, masterSettings);
+    startTransitionOverlay(
+      {
+        label: 'Keluar dari Bilik Suara...',
+        eyebrow: 'MENGAKHIRI SESI PEMILIH',
+        subtitle: `Menutup bilik suara ${branding.schoolName}...`,
+        schoolName: branding.schoolName,
+        logoUrl: branding.logoUrl,
+        isPlatformContext: false,
+        durationMs: 650,
+      },
+      () => {
+        setActiveVoterId(null);
+        setActiveVoterSnapshot(null);
+        setView('LOGIN');
+      }
+    );
+  }, [masterSettings, schools, startTransitionOverlay]);
 
   const handleAdminLogout = () => {
-    setLogoutLoadingLabel('Keluar dari Panel Admin...');
-    window.setTimeout(() => {
-      clearAdminSession();
-      clearPersistedAdminTab();
-      savePersistedPublicMonitor(false);
-      setActiveAdminId(null);
-      setAdminSnapshot(null);
-      setView('LOGIN');
-      setLogoutLoadingLabel(null);
-      notify('info', 'Keluar Panel Admin', 'Sesi pengelola telah diakhiri.');
-    }, 350);
+    const wasMaster = activeAdmin?.role === 'MASTER_ADMIN';
+    const currentDb = dbRef.current;
+    const currentSchool = schools.find((s) => s.id === activeSchoolIdRef.current) || null;
+    const branding = resolveEffectiveSchoolBranding(currentSchool, currentDb.settings, masterSettings);
+    const platformLogo = resolvePlatformLogoUrl(masterSettings);
+    startTransitionOverlay(
+      {
+        label: 'Keluar ke Halaman Login...',
+        eyebrow: 'MENGAKHIRI SESI AKUN',
+        subtitle: wasMaster
+          ? 'Menutup sesi Master Admin...'
+          : `Menutup sesi ${branding.schoolName}...`,
+        schoolName: wasMaster
+          ? masterSettings.platformTitle || 'E-Voting OSIS Multi-Sekolah'
+          : branding.schoolName,
+        logoUrl: wasMaster ? platformLogo : branding.logoUrl,
+        isPlatformContext: wasMaster,
+        durationMs: 950,
+      },
+      () => {
+        clearAdminSession();
+        clearPersistedAdminTab();
+        savePersistedPublicMonitor(false);
+        setActiveAdminId(null);
+        setAdminSnapshot(null);
+        setActiveVoterId(null);
+        setActiveVoterSnapshot(null);
+        setAdminLoginInitialMode('LOGIN');
+        setView('ADMIN_LOGIN');
+        if (wasMaster) {
+          void signOutGoogle().catch(() => {});
+        }
+        notify('info', 'Keluar Akun', 'Sesi akun telah diakhiri.');
+      }
+    );
   };
 
   useEffect(() => {
     return () => {
       if (refreshTimerRef.current !== null) {
         window.clearTimeout(refreshTimerRef.current);
+      }
+      if (transitionTimerRef.current !== null) {
+        window.clearTimeout(transitionTimerRef.current);
       }
     };
   }, []);
@@ -1093,22 +1478,32 @@ function AppContent() {
   }, [isRefreshingApp]);
 
   const handleOpenLiveMonitor = () => {
-    setPreviousViewBeforeMonitor(view === 'MONITOR' ? 'LOGIN' : view);
+    const isMaster = Boolean(activeAdmin && isMasterAdminUser(activeAdmin));
+    if (!isMaster && !schoolEntitlements.canUseLiveMonitor) {
+      setProUpgradePrompt({
+        isOpen: true,
+        featureName: 'Live Monitor Real-Time',
+        description: 'Fitur Live Monitor Quick Count Real-Time hanya tersedia pada Mode Pro.',
+      });
+      return;
+    }
+    setPreviousViewBeforeMonitor(view === 'MONITOR' ? (activeAdmin ? 'LOGIN' : 'ADMIN_LOGIN') : view);
     setView('MONITOR');
   };
 
   const handleBackFromMonitor = () => {
     if (previousViewBeforeMonitor === 'ADMIN' && activeAdmin) {
       setView('ADMIN');
-    } else if (previousViewBeforeMonitor === 'ADMIN_LOGIN') {
-      setView('ADMIN_LOGIN');
-    } else {
+    } else if (activeAdmin) {
       setView('LOGIN');
+    } else {
+      setView('ADMIN_LOGIN');
     }
   };
 
   const handleToggleSecretMode = () => {
-    const latestDb = loadDatabase();
+    const schoolId = activeSchoolIdRef.current;
+    const latestDb = loadDatabase(schoolId);
     const nextHide = !latestDb.settings.hideLiveResults;
     const actorName = activeAdmin ? activeAdmin.fullName : 'Operator Live Monitor';
     const actorRole = activeAdmin ? activeAdmin.role : 'SYSTEM';
@@ -1121,12 +1516,18 @@ function AppContent() {
         ? 'Menyembunyikan angka hasil pada Live Monitor.'
         : 'Menampilkan angka hasil pada Live Monitor.'
     );
-    commitDb({
+    const saved = commitDb({
       ...latestDb,
       settings: { ...latestDb.settings, hideLiveResults: nextHide },
       auditLogs: nextLogs,
     });
-    void apiToggleSecretMode(nextHide, actorName, actorRole);
+    setCloudSummary(buildOptimisticCloudSummary(saved, SHARED_WORKSPACE_OWNER_ID));
+    setImmediateGasPushCounter((c) => c + 1);
+    void apiToggleSecretMode(nextHide, actorName, actorRole, schoolId).then((res) => {
+      if (res?.ok) {
+        void emitHybridSignalAfterMutation(res.syncTimestamp);
+      }
+    });
     notify(
       'info',
       nextHide ? 'Mode Rahasia Aktif' : 'Hasil Ditampilkan',
@@ -1136,12 +1537,20 @@ function AppContent() {
     );
   };
 
-  // Optimized CSV Import handler (450-doc writeBatch + NIS doc ID + candidate reset + 1 summary doc update)
+  // CSV Import handler: save to Cloud SQL via /.netlify/functions/sync then publish sync_signals/global
   const handleImportCsvVoters = async (
     importedVoters: Voter[],
     skippedCount: number
   ): Promise<void> => {
     if (!activeAdmin) return;
+    const schoolId = activeSchoolIdRef.current;
+    if (!isMasterAdminUser(activeAdmin)) {
+      const check = validateVoterUpdateEntitlement(importedVoters, activeSchool, isAdditionalVoter);
+      if (!check.ok) {
+        notify('error', 'Batas Mode Reguler', check.error);
+        return;
+      }
+    }
     const resetCandidates = db.candidates.map((c) => ({ ...c, votes: 0 }));
     const nextLogs = addAuditLog(
       db.auditLogs,
@@ -1150,158 +1559,79 @@ function AppContent() {
       'IMPORT_DPT_CSV',
       `Mengimpor ${importedVoters.length} pemilih baru dari CSV (${skippedCount} duplikat dilewati) & mereset perolehan suara ke 0.`
     );
-    savePendingOfflineVotes([]);
-    setPendingOfflineVotes([]);
+    const remainingOtherSchools = loadPendingOfflineVotes().filter(
+      (v) => (v.schoolId || CANONICAL_DEFAULT_SCHOOL_ID) !== schoolId
+    );
+    savePendingOfflineVotes(remainingOtherSchools);
+    setPendingOfflineVotes(remainingOtherSchools);
     const saved = commitDb({
       ...db,
+      schoolId,
       voters: importedVoters,
       candidates: resetCandidates,
       auditLogs: nextLogs,
     });
     setImmediateGasPushCounter((c) => c + 1);
-    if (user && autoSyncEnabled && !quotaExceeded) {
-      setCloudSummary(buildOptimisticCloudSummary(saved, user.uid));
-    }
-    void apiRestoreDatabase(saved);
+    setCloudSummary(buildOptimisticCloudSummary(saved, SHARED_WORKSPACE_OWNER_ID));
+    setSyncStatus('syncing');
 
-    if (user && autoSyncEnabled && !quotaExceeded) {
-      syncInFlightRef.current = true;
-      setSyncStatus('syncing');
-      try {
-        const res = await importCsvVotersToFirestore(user, importedVoters, saved);
-        lastSyncedTsRef.current = saved.lastUpdated;
-        lastPulledTsRef.current = res.clientUpdatedAt;
-        setLastCloudSyncAt(Date.now());
-        setSyncStatus('synced');
-        setSyncError(null);
-      } catch (err) {
-        handleCloudSyncFailure(err);
-      } finally {
-        syncInFlightRef.current = false;
-      }
+    const res = await apiRestoreDatabase(saved, false, schoolId);
+    if (res?.ok) {
+      await emitHybridSignalAfterMutation(res.syncTimestamp);
+    } else {
+      setSyncStatus('error');
     }
   };
 
   const handleUpdateVoters = (nextVoters: Voter[], action: string, detail: string) => {
     if (!activeAdmin) return;
-    const prevVoters = db.voters;
-    const nextLogs = addAuditLog(db.auditLogs, activeAdmin.fullName, activeAdmin.role, action, detail);
-    const saved = commitDb({ ...db, voters: nextVoters, auditLogs: nextLogs });
-    if (user && autoSyncEnabled && !quotaExceeded) {
-      setCloudSummary((prev) =>
-        prev && saved.voters.length >= (prev.totalDpt || 0)
-          ? buildOptimisticCloudSummary(saved, user.uid)
-          : prev
-      );
-    }
-    void apiUpdateVoters(nextVoters, activeAdmin.fullName, activeAdmin.role, action, detail);
-
-    if (!user || !autoSyncEnabled || quotaExceeded) return;
-
-    if (action === 'ADD_VOTER' && nextVoters.length > 0) {
-      lastSyncedTsRef.current = saved.lastUpdated;
-      void (async () => {
-        syncInFlightRef.current = true;
-        setSyncStatus('syncing');
-        try {
-          await syncSingleVoterToFirestore(user, nextVoters[0], saved);
-          setLastCloudSyncAt(Date.now());
-          setSyncStatus('synced');
-          setSyncError(null);
-        } catch (err) {
-          handleCloudSyncFailure(err);
-        } finally {
-          syncInFlightRef.current = false;
-        }
-      })();
-      return;
-    }
-
-    if (action === 'DELETE_VOTER' || action === 'BULK_DELETE_VOTERS') {
-      const nextIds = new Set(nextVoters.map((v) => v.id));
-      const deletedDocIds = prevVoters
-        .filter((v) => !nextIds.has(v.id))
-        .map((v) => getVoterDocIdFromNis(v.nis) || v.id);
-      lastSyncedTsRef.current = saved.lastUpdated;
-      void (async () => {
-        syncInFlightRef.current = true;
-        setSyncStatus('syncing');
-        try {
-          await deleteVotersBatchFromFirestore(user, deletedDocIds, saved);
-          setLastCloudSyncAt(Date.now());
-          setSyncStatus('synced');
-          setSyncError(null);
-        } catch (err) {
-          handleCloudSyncFailure(err);
-        } finally {
-          syncInFlightRef.current = false;
-        }
-      })();
-      return;
-    }
-
-    if (action === 'IMPORT_DPT_GOOGLE_SHEETS' || action === 'IMPORT_DPTB_CSV') {
-      const prevIds = new Set(prevVoters.map((v) => v.id));
-      const addedVoters = nextVoters.filter((v) => !prevIds.has(v.id));
-      if (addedVoters.length > 0) {
-        lastSyncedTsRef.current = saved.lastUpdated;
-        void (async () => {
-          syncInFlightRef.current = true;
-          setSyncStatus('syncing');
-          try {
-            await upsertVotersBatchToFirestore(user, addedVoters, saved);
-            setLastCloudSyncAt(Date.now());
-            setSyncStatus('synced');
-            setSyncError(null);
-          } catch (err) {
-            handleCloudSyncFailure(err);
-          } finally {
-            syncInFlightRef.current = false;
-          }
-        })();
+    const schoolId = activeSchoolIdRef.current;
+    if (!isMasterAdminUser(activeAdmin)) {
+      const check = validateVoterUpdateEntitlement(nextVoters, activeSchool, isAdditionalVoter);
+      if (!check.ok) {
+        notify('error', 'Batas Mode Reguler', check.error);
+        return;
       }
     }
+    const nextLogs = addAuditLog(db.auditLogs, activeAdmin.fullName, activeAdmin.role, action, detail);
+    const saved = commitDb({ ...db, schoolId, voters: nextVoters, auditLogs: nextLogs });
+    setImmediateGasPushCounter((c) => c + 1);
+    setCloudSummary(buildOptimisticCloudSummary(saved, SHARED_WORKSPACE_OWNER_ID));
+    setSyncStatus('syncing');
+
+    void apiUpdateVoters(
+      nextVoters,
+      activeAdmin.fullName,
+      activeAdmin.role,
+      action,
+      detail,
+      schoolId
+    ).then((res) => {
+      if (res?.ok) {
+        void emitHybridSignalAfterMutation(res.syncTimestamp);
+      } else {
+        setSyncStatus('error');
+      }
+    });
   };
 
   const handleEditVoter = (voterId: string, payload: VoterEditPayload): boolean => {
     if (!activeAdmin) return false;
+    const schoolId = activeSchoolIdRef.current;
     try {
       const { nextState } = applyVoterEditInState(db, voterId, payload, activeAdmin);
-      const saved = commitDb(nextState);
+      const saved = commitDb({ ...nextState, schoolId });
       setImmediateGasPushCounter((c) => c + 1);
-      if (user && autoSyncEnabled && !quotaExceeded) {
-        setCloudSummary((prev) =>
-          prev && saved.voters.length >= (prev.totalDpt || 0)
-            ? buildOptimisticCloudSummary(saved, user.uid)
-            : prev
-        );
-        lastSyncedTsRef.current = saved.lastUpdated;
-        const editedVoter = saved.voters.find((v) => v.id === voterId);
-        void (async () => {
-          syncInFlightRef.current = true;
-          setSyncStatus('syncing');
-          try {
-            if (editedVoter) {
-              await syncSingleVoterToFirestore(user, editedVoter, saved);
-            }
-            await syncSummaryAndCandidatesToFirestore(user, saved);
-            setLastCloudSyncAt(Date.now());
-            setSyncStatus('synced');
-            setSyncError(null);
-          } catch (err) {
-            handleCloudSyncFailure(err);
-          } finally {
-            syncInFlightRef.current = false;
-          }
-        })();
-      }
+      setCloudSummary(buildOptimisticCloudSummary(saved, SHARED_WORKSPACE_OWNER_ID));
+      setSyncStatus('syncing');
 
       void (async () => {
         const serverRes = await apiEditVoter(
           voterId,
           payload,
           activeAdmin.fullName,
-          activeAdmin.role
+          activeAdmin.role,
+          schoolId
         );
         const serverDb = serverRes && serverRes.ok ? serverRes.db : undefined;
         const serverEditedVoter = serverDb?.voters.find((v) => v.id === voterId);
@@ -1323,10 +1653,19 @@ function AppContent() {
         );
 
         if (serverInSync && serverDb) {
-          saveDatabase(serverDb, true);
-          setDb(serverDb);
+          if (schoolId === activeSchoolIdRef.current) {
+            saveDatabase(serverDb, true, schoolId);
+            setDb(serverDb);
+            setCloudSummary(buildOptimisticCloudSummary(serverDb, SHARED_WORKSPACE_OWNER_ID));
+          }
+          await emitHybridSignalAfterMutation(serverRes?.syncTimestamp);
         } else {
-          await apiRestoreDatabase(nextState);
+          const restoreRes = await apiRestoreDatabase({ ...nextState, schoolId }, false, schoolId);
+          if (restoreRes?.ok) {
+            await emitHybridSignalAfterMutation(restoreRes.syncTimestamp);
+          } else {
+            setSyncStatus('error');
+          }
         }
       })();
       return true;
@@ -1343,16 +1682,57 @@ function AppContent() {
     detail: string
   ) => {
     if (!activeAdmin) return;
+    const schoolId = activeSchoolIdRef.current;
+    if (!isMasterAdminUser(activeAdmin)) {
+      const check = validateCandidateUpdateEntitlement(nextCandidates, activeSchool);
+      if (!check.ok) {
+        notify('error', 'Batas Mode Reguler', check.error);
+        return;
+      }
+    }
     const nextLogs = addAuditLog(db.auditLogs, activeAdmin.fullName, activeAdmin.role, action, detail);
-    commitDb({ ...db, candidates: nextCandidates, auditLogs: nextLogs });
-    void apiUpdateCandidates(nextCandidates, activeAdmin.fullName, activeAdmin.role, action, detail);
+    const saved = commitDb({ ...db, schoolId, candidates: nextCandidates, auditLogs: nextLogs });
+    setCloudSummary(buildOptimisticCloudSummary(saved, SHARED_WORKSPACE_OWNER_ID));
+    setImmediateGasPushCounter((c) => c + 1);
+    setSyncStatus('syncing');
+    void apiUpdateCandidates(
+      nextCandidates,
+      activeAdmin.fullName,
+      activeAdmin.role,
+      action,
+      detail,
+      schoolId
+    ).then((res) => {
+      if (res?.ok) {
+        void emitHybridSignalAfterMutation(res.syncTimestamp);
+      } else {
+        setSyncStatus('error');
+      }
+    });
   };
 
   const handleUpdateAdmins = (nextAdmins: AdminUser[], action: string, detail: string) => {
     if (!activeAdmin) return;
+    const schoolId = activeSchoolIdRef.current;
+    const cleanAdmins = filterPanitiaForSchoolAdmin(nextAdmins);
     const nextLogs = addAuditLog(db.auditLogs, activeAdmin.fullName, activeAdmin.role, action, detail);
-    commitDb({ ...db, admins: nextAdmins, auditLogs: nextLogs });
-    void apiUpdateAdmins(nextAdmins, activeAdmin.fullName, activeAdmin.role, action, detail);
+    commitDb({ ...db, schoolId, admins: cleanAdmins, auditLogs: nextLogs });
+    setImmediateGasPushCounter((c) => c + 1);
+    setSyncStatus('syncing');
+    void apiUpdateAdmins(
+      cleanAdmins,
+      activeAdmin.fullName,
+      activeAdmin.role,
+      action,
+      detail,
+      schoolId
+    ).then((res) => {
+      if (res?.ok) {
+        void emitHybridSignalAfterMutation(res.syncTimestamp);
+      } else {
+        setSyncStatus('error');
+      }
+    });
   };
 
   const handleUpdateSettings = (
@@ -1361,71 +1741,89 @@ function AppContent() {
     detail: string
   ) => {
     if (!activeAdmin) return;
+    const schoolId = activeSchoolIdRef.current;
+    const enforcedSettings = isMasterAdminUser(activeAdmin)
+      ? nextSettings
+      : enforceRegulerElectionSettings(nextSettings, schoolEntitlements, masterSettings);
     const nextLogs = addAuditLog(db.auditLogs, activeAdmin.fullName, activeAdmin.role, action, detail);
-    commitDb({ ...db, settings: nextSettings, auditLogs: nextLogs });
-    void apiUpdateSettings(nextSettings, activeAdmin.fullName, activeAdmin.role, action, detail);
+    const saved = commitDb({ ...db, schoolId, settings: enforcedSettings, auditLogs: nextLogs });
+    setCloudSummary(buildOptimisticCloudSummary(saved, SHARED_WORKSPACE_OWNER_ID));
+    setImmediateGasPushCounter((c) => c + 1);
+    setSyncStatus('syncing');
+    void apiUpdateSettings(
+      enforcedSettings,
+      activeAdmin.fullName,
+      activeAdmin.role,
+      action,
+      detail,
+      schoolId
+    ).then((res) => {
+      if (res?.ok) {
+        void emitHybridSignalAfterMutation(res.syncTimestamp);
+      } else {
+        setSyncStatus('error');
+      }
+    });
   };
 
   const handleResetElection = () => {
     if (!activeAdmin) return;
-    savePendingOfflineVotes([]);
-    setPendingOfflineVotes([]);
-    const nextState = resetElectionData(db, activeAdmin);
+    const schoolId = activeSchoolIdRef.current;
+    const remainingOtherSchools = loadPendingOfflineVotes().filter(
+      (v) => (v.schoolId || CANONICAL_DEFAULT_SCHOOL_ID) !== schoolId
+    );
+    savePendingOfflineVotes(remainingOtherSchools);
+    setPendingOfflineVotes(remainingOtherSchools);
+    const nextState = resetElectionData({ ...db, schoolId }, activeAdmin);
     const saved = commitDb(nextState);
     setImmediateGasPushCounter((c) => c + 1);
-    if (user && autoSyncEnabled && !quotaExceeded) {
-      setCloudSummary(buildOptimisticCloudSummary(saved, user.uid));
-    } else {
-      setCloudSummary(null);
-    }
-    void apiResetElection(activeAdmin);
+    setCloudSummary(buildOptimisticCloudSummary(saved, SHARED_WORKSPACE_OWNER_ID));
+    setSyncStatus('syncing');
 
-    if (user && autoSyncEnabled && !quotaExceeded) {
-      lastSyncedTsRef.current = saved.lastUpdated;
-      void (async () => {
-        syncInFlightRef.current = true;
-        setSyncStatus('syncing');
-        try {
-          await importCsvVotersToFirestore(user, saved.voters, saved);
-          setLastCloudSyncAt(Date.now());
-          setSyncStatus('synced');
-          setSyncError(null);
-        } catch (err) {
-          handleCloudSyncFailure(err);
-        } finally {
-          syncInFlightRef.current = false;
-        }
-      })();
-    }
+    void apiResetElection(activeAdmin, schoolId).then((res) => {
+      if (res?.ok) {
+        void emitHybridSignalAfterMutation(res.syncTimestamp);
+      } else {
+        setSyncStatus('error');
+      }
+    });
 
     notify(
       'success',
-      'Reset Data Berhasil',
-      'Perolehan suara dan status memilih DPT telah dikosongkan.'
+      'Reset Data Sekolah Berhasil',
+      `Perolehan suara dan status memilih DPT untuk ${db.settings.schoolName} telah dikosongkan.`
     );
   };
 
   const applyCloudRestore = useCallback(
     (nextDb: DatabaseState, logByAdmin: AdminUser | null = null) => {
+      const schoolId = nextDb.schoolId || activeSchoolIdRef.current;
       const targetLogs = logByAdmin
         ? addAuditLog(
             nextDb.auditLogs,
             logByAdmin.fullName,
             logByAdmin.role,
-            'RESTORE_FROM_FIRESTORE',
-            `Memuat ${nextDb.voters.length} DPT dan ${nextDb.candidates.length} Paslon tersinkron dari Firebase Firestore.`
+            'RESTORE_FROM_CLOUDSQL',
+            `Memuat ${nextDb.voters.length} DPT dan ${nextDb.candidates.length} Paslon tersinkron dari Cloud SQL PostgreSQL.`
           )
         : nextDb.auditLogs;
-      const normalized = saveDatabase({ ...nextDb, auditLogs: targetLogs }, !logByAdmin);
-      lastPulledTsRef.current = normalized.lastUpdated;
-      lastSyncedTsRef.current = normalized.lastUpdated;
-      setDb(normalized);
-      if (user && autoSyncEnabled && !quotaExceededRef.current) {
-        setCloudSummary(buildOptimisticCloudSummary(normalized, user.uid));
+      const normalized = saveDatabase(
+        { ...nextDb, schoolId, auditLogs: targetLogs },
+        !logByAdmin,
+        schoolId
+      );
+      if (schoolId === activeSchoolIdRef.current) {
+        setDb(normalized);
+        setCloudSummary(buildOptimisticCloudSummary(normalized, SHARED_WORKSPACE_OWNER_ID));
       }
-      void apiRestoreDatabase(normalized);
+      setImmediateGasPushCounter((c) => c + 1);
+      void apiRestoreDatabase(normalized, false, schoolId).then((res) => {
+        if (res?.ok) {
+          void emitHybridSignalAfterMutation(res.syncTimestamp);
+        }
+      });
     },
-    [user, autoSyncEnabled, setCloudSummary]
+    [emitHybridSignalAfterMutation, setCloudSummary]
   );
 
   const handleRestoreFromCloud = (nextDb: DatabaseState) => {
@@ -1435,63 +1833,419 @@ function AppContent() {
 
   const handleGasRemoteDb = useCallback(
     (remoteDb: DatabaseState) => {
-      lastPulledTsRef.current = remoteDb.lastUpdated;
-      lastSyncedTsRef.current = remoteDb.lastUpdated;
+      const schoolId = activeSchoolIdRef.current;
+      if (remoteDb.schoolId && remoteDb.schoolId !== schoolId) return;
       setDb(remoteDb);
-      if (user && autoSyncEnabled && !quotaExceededRef.current) {
-        setCloudSummary(buildOptimisticCloudSummary(remoteDb, user.uid));
-      }
-      void probeServerBackend().then((expressAvailable) => {
-        if (expressAvailable) {
-          return apiRestoreDatabase(remoteDb, true);
+      setCloudSummary(buildOptimisticCloudSummary(remoteDb, SHARED_WORKSPACE_OWNER_ID));
+      void apiRestoreDatabase(remoteDb, true, schoolId).then((res) => {
+        if (res?.ok) {
+          void emitHybridSignalAfterMutation(res.syncTimestamp);
         }
-        return null;
       });
     },
-    [user, autoSyncEnabled, setCloudSummary]
+    [emitHybridSignalAfterMutation, setCloudSummary]
   );
+
+  // Mode Pro & Support Chat Handlers
+  const handleClaimProDemo = async () => {
+    const targetSchool = schools.find((s) => s.id === activeSchoolIdRef.current);
+    if (!targetSchool) return;
+    const optimisticSchool = activateProDemoInSchool(targetSchool);
+    const updatedLocalSchools = saveSchoolsRegistry(
+      loadSchoolsRegistry().map((s) => (s.id === targetSchool.id ? optimisticSchool : s))
+    );
+    setSchools(updatedLocalSchools);
+
+    const serverRes = await apiClaimProDemo(targetSchool.id);
+    if (serverRes?.ok && serverRes.school) {
+      setSchools(
+        saveSchoolsRegistry(
+          loadSchoolsRegistry().map((s) => (s.id === targetSchool.id ? serverRes.school! : s))
+        )
+      );
+      void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    }
+    notify(
+      'success',
+      'Demo Gratis Mode Pro Aktif!',
+      'Anda dapat menikmati seluruh fitur Mode Pro selama 2 hari ke depan.'
+    );
+  };
+
+  const handleDeclineProDemo = async () => {
+    const targetSchool = schools.find((s) => s.id === activeSchoolIdRef.current);
+    if (!targetSchool) return;
+    const optimisticSchool = dismissProDemoInSchool(targetSchool);
+    const updatedLocalSchools = saveSchoolsRegistry(
+      loadSchoolsRegistry().map((s) => (s.id === targetSchool.id ? optimisticSchool : s))
+    );
+    setSchools(updatedLocalSchools);
+
+    const serverRes = await apiDismissProDemo(targetSchool.id);
+    if (serverRes?.ok && serverRes.school) {
+      setSchools(
+        saveSchoolsRegistry(
+          loadSchoolsRegistry().map((s) => (s.id === targetSchool.id ? serverRes.school! : s))
+        )
+      );
+      void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    }
+    notify(
+      'info',
+      'Mode Reguler Aktif',
+      'Anda tetap dapat mengaktifkan Demo 2 Hari atau Upgrade kapan saja melalui menu Mode Pro.'
+    );
+  };
+
+  const handleSubmitProRequest = async (payload: {
+    packageId: string;
+    paymentMethodId: string;
+    senderName: string;
+    paymentProofUrl: string;
+    notes?: string;
+  }): Promise<boolean> => {
+    const schoolId = activeSchoolIdRef.current;
+    const targetSchool = schools.find((s) => s.id === schoolId) || null;
+    const pkg = proPackages.find((p) => p.id === payload.packageId);
+    const pm = proPaymentMethods.find((m) => m.id === payload.paymentMethodId);
+    if (!pkg || !pm) {
+      notify('error', 'Data Tidak Lengkap', 'Pilih paket dan metode pembayaran yang valid.');
+      return false;
+    }
+
+    const nowIso = new Date().toISOString();
+    const requestDraft: ProUpgradeRequest = {
+      id: generateId('pro_req'),
+      schoolId,
+      schoolName: targetSchool?.schoolName || effectiveBranding.schoolName,
+      npsn: targetSchool?.npsn || '',
+      requesterUsername: activeAdmin?.username || targetSchool?.adminUsername || '',
+      requesterName: activeAdmin?.fullName || payload.senderName.trim(),
+      packageId: pkg.id,
+      packageName: pkg.name,
+      amountIdr: pkg.priceIdr,
+      durationDays: pkg.durationDays,
+      paymentMethodId: pm.id,
+      paymentMethodLabel: `${pm.providerName} (${pm.accountNumber})`,
+      senderName: payload.senderName.trim(),
+      paymentProofUrl: payload.paymentProofUrl,
+      notes: payload.notes?.trim() || undefined,
+      status: 'pending',
+      notifiedSchool: false,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const serverRes = await apiSubmitProRequest(schoolId, requestDraft);
+    const finalReq = serverRes?.ok && serverRes.request ? serverRes.request : requestDraft;
+    const mergedReqs = saveProRequestsCache(
+      mergeProRequestsDelta(loadProRequestsCache(), [finalReq])
+    );
+    setProRequests(mergedReqs);
+
+    if (serverRes?.ok) {
+      void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    }
+    notify(
+      'success',
+      'Bukti Pembayaran Terkirim',
+      'Permohonan aktivasi Mode Pro menunggu verifikasi Master Admin.'
+    );
+    return true;
+  };
+
+  const handleReviewProRequest = async (params: {
+    requestId: string;
+    decision: 'approved' | 'rejected';
+    rejectionReason?: string;
+  }) => {
+    const masterEmail = activeAdmin?.email || MASTER_ADMIN_EMAIL;
+    const existingReq = proRequests.find((r) => r.id === params.requestId);
+    if (!existingReq) return;
+
+    const serverRes = await apiReviewProRequest({
+      ...params,
+      masterEmail,
+    });
+
+    const nowIso = new Date().toISOString();
+    const receiptCode =
+      existingReq.receiptCode ||
+      `PRO-${existingReq.id.replace(/[^a-zA-Z0-9]/g, '').slice(-8).toUpperCase()}`;
+
+    const updatedReq: ProUpgradeRequest =
+      serverRes?.ok && serverRes.request
+        ? serverRes.request
+        : {
+            ...existingReq,
+            status: params.decision,
+            rejectionReason: params.decision === 'rejected' ? params.rejectionReason : undefined,
+            verifiedBy: activeAdmin?.fullName || masterEmail,
+            verifiedAt: nowIso,
+            receiptCode: params.decision === 'approved' ? receiptCode : existingReq.receiptCode,
+            notifiedSchool: false,
+            updatedAt: nowIso,
+          };
+
+    const mergedReqs = saveProRequestsCache(
+      mergeProRequestsDelta(loadProRequestsCache(), [updatedReq])
+    );
+    setProRequests(mergedReqs);
+
+    if (params.decision === 'approved') {
+      const targetSchool = schools.find((s) => s.id === existingReq.schoolId);
+      const updatedSchool =
+        serverRes?.ok && serverRes.school
+          ? serverRes.school
+          : targetSchool
+            ? activatePaidProInSchool(targetSchool, {
+                packageId: existingReq.packageId,
+                packageName: existingReq.packageName,
+                durationDays: existingReq.durationDays,
+                receiptCode,
+              })
+            : null;
+      if (updatedSchool) {
+        setSchools(
+          saveSchoolsRegistry(
+            loadSchoolsRegistry().map((s) => (s.id === updatedSchool.id ? updatedSchool : s))
+          )
+        );
+      }
+    }
+
+    if (serverRes?.ok) {
+      void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    }
+
+    notify(
+      params.decision === 'approved' ? 'success' : 'info',
+      params.decision === 'approved' ? 'Mode Pro Disetujui' : 'Permohonan Mode Pro Ditolak',
+      params.decision === 'approved'
+        ? `${existingReq.schoolName} telah diaktifkan ke Mode Pro & struk PDF tersedia.`
+        : `Permohonan dari ${existingReq.schoolName} telah ditolak.`
+    );
+  };
+
+  const handleMarkProNotificationsRead = async (schoolId: string) => {
+    const nowIso = new Date().toISOString();
+    const nextReqs = loadProRequestsCache().map((r) =>
+      r.schoolId === schoolId && !r.notifiedSchool && r.status !== 'pending'
+        ? { ...r, notifiedSchool: true, updatedAt: nowIso }
+        : r
+    );
+    setProRequests(saveProRequestsCache(nextReqs));
+    const serverRes = await apiMarkProNotificationsRead(schoolId);
+    if (serverRes?.ok) {
+      void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    }
+  };
+
+  const handleSaveProConfig = async (params: {
+    proPackages?: ProPackage[];
+    proPaymentMethods?: ProPaymentMethod[];
+  }) => {
+    const masterEmail = activeAdmin?.email || MASTER_ADMIN_EMAIL;
+    if (params.proPackages) {
+      setProPackages(saveProPackagesCache(params.proPackages));
+    }
+    if (params.proPaymentMethods) {
+      setProPaymentMethods(saveProPaymentMethodsCache(params.proPaymentMethods));
+    }
+
+    const serverRes = await apiUpsertProConfig({
+      masterEmail,
+      proPackages: params.proPackages,
+      proPaymentMethods: params.proPaymentMethods,
+    });
+    if (serverRes?.ok) {
+      if (serverRes.proPackages) {
+        setProPackages(saveProPackagesCache(serverRes.proPackages));
+      }
+      if (serverRes.proPaymentMethods) {
+        setProPaymentMethods(saveProPaymentMethodsCache(serverRes.proPaymentMethods));
+      }
+      void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    }
+    notify('success', 'Konfigurasi Mode Pro Disimpan', 'Paket & metode pembayaran diperbarui.');
+  };
+
+  const handleSetSchoolPlan = async (params: {
+    schoolId: string;
+    planTier: SchoolPlanTier;
+    durationDays?: number;
+  }) => {
+    const masterEmail = activeAdmin?.email || MASTER_ADMIN_EMAIL;
+    const targetSchool = schools.find((s) => s.id === params.schoolId);
+    if (!targetSchool) return;
+
+    const nowIso = new Date().toISOString();
+    const durationDays = Math.max(1, params.durationDays || 30);
+    let optimisticSchool: SchoolAccount;
+    if (params.planTier === 'PRO') {
+      optimisticSchool = activatePaidProInSchool(targetSchool, {
+        packageId: 'manual_master',
+        packageName: `Aktivasi Manual Master (${durationDays} Hari)`,
+        durationDays,
+        receiptCode: `MNL-${Date.now().toString(36).toUpperCase()}`,
+      });
+    } else if (params.planTier === 'PRO_DEMO') {
+      optimisticSchool = activateProDemoInSchool(targetSchool);
+    } else {
+      optimisticSchool = {
+        ...targetSchool,
+        planTier: 'REGULER',
+        proExpiresAt: undefined,
+        activePackageId: undefined,
+        activePackageName: undefined,
+        proUpdatedAt: nowIso,
+        updatedAt: nowIso,
+      };
+    }
+
+    setSchools(
+      saveSchoolsRegistry(
+        loadSchoolsRegistry().map((s) => (s.id === targetSchool.id ? optimisticSchool : s))
+      )
+    );
+
+    const serverRes = await apiSetSchoolPlan({
+      schoolId: params.schoolId,
+      planTier: params.planTier,
+      masterEmail,
+      durationDays,
+    });
+    if (serverRes?.ok && serverRes.school) {
+      setSchools(
+        saveSchoolsRegistry(
+          loadSchoolsRegistry().map((s) => (s.id === targetSchool.id ? serverRes.school! : s))
+        )
+      );
+      void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    }
+
+    notify(
+      'success',
+      'Paket Sekolah Diperbarui',
+      `${targetSchool.schoolName} kini menggunakan mode ${params.planTier}.`
+    );
+  };
+
+  const handleSendChatMessage = async (params: {
+    schoolId: string;
+    schoolName: string;
+    senderRole: ChatSenderRole;
+    senderName: string;
+    message: string;
+  }): Promise<boolean> => {
+    const nowIso = new Date().toISOString();
+    const optimisticMsg: SupportChatMessage = {
+      id: generateId('chat'),
+      schoolId: params.schoolId,
+      schoolName: params.schoolName,
+      senderRole: params.senderRole,
+      senderName: params.senderName,
+      message: params.message.trim(),
+      readBySchool: params.senderRole === 'SCHOOL_ADMIN',
+      readByMaster: params.senderRole === 'MASTER_ADMIN',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const serverRes = await apiSendChatMessage(params);
+    const savedMsg = serverRes?.ok && serverRes.message ? serverRes.message : optimisticMsg;
+    setSupportMessages(
+      saveSupportMessagesCache(mergeSupportMessagesDelta(loadSupportMessagesCache(), [savedMsg]))
+    );
+    if (serverRes?.ok) {
+      void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    }
+    return true;
+  };
+
+  const handleMarkChatRead = async (params: {
+    schoolId: string;
+    readerRole: ChatSenderRole;
+  }) => {
+    const nowIso = new Date().toISOString();
+    const nextMsgs = loadSupportMessagesCache().map((m) => {
+      if (m.schoolId !== params.schoolId) return m;
+      if (params.readerRole === 'MASTER_ADMIN' && m.senderRole === 'SCHOOL_ADMIN' && !m.readByMaster) {
+        return { ...m, readByMaster: true, updatedAt: nowIso };
+      }
+      if (params.readerRole === 'SCHOOL_ADMIN' && m.senderRole === 'MASTER_ADMIN' && !m.readBySchool) {
+        return { ...m, readBySchool: true, updatedAt: nowIso };
+      }
+      return m;
+    });
+    setSupportMessages(saveSupportMessagesCache(nextMsgs));
+    const serverRes = await apiMarkChatRead(params);
+    if (serverRes?.ok) {
+      void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    }
+  };
+
+  const isSchoolSession = Boolean(activeAdmin && !isMasterAdminUser(activeAdmin));
+  const splashSchoolTitle = isSchoolSession
+    ? effectiveBranding.schoolName
+    : masterSettings.platformTitle || 'E-VOTING PENGURUS OSIS';
 
   useEffect(() => {
     if (!showIntro) return;
-    void prefetchMaleVoice(buildWelcomeVoiceText(db.settings.schoolName));
-  }, [showIntro, db.settings.schoolName]);
+    void prefetchMaleVoice(buildWelcomeVoiceText(splashSchoolTitle));
+  }, [showIntro, splashSchoolTitle]);
 
   const handleSplashComplete = useCallback(() => {
     setShowIntro(false);
-    const welcomeText = buildWelcomeVoiceText(dbRef.current.settings.schoolName);
+    const activeNonMaster = activeAdmin && !isMasterAdminUser(activeAdmin);
+    const currentSchool = schools.find((s) => s.id === activeSchoolIdRef.current) || null;
+    const titleForVoice = activeNonMaster
+      ? resolveEffectiveSchoolBranding(currentSchool, dbRef.current.settings, masterSettings).schoolName
+      : masterSettings.platformTitle || 'E-Voting Pengurus OSIS';
+    const welcomeText = buildWelcomeVoiceText(titleForVoice);
     void speakMaleVoice(welcomeText, {
       interrupt: true,
       allowDeferredOnGesture: true,
     });
-  }, []);
+  }, [activeAdmin, masterSettings, schools]);
+
+  const schoolPendingOfflineVotes = filterOfflineVotesBySchool(pendingOfflineVotes, activeSchoolId);
 
   const effectiveSummaryOverride = resolveEffectiveSummaryOverride({
-    db,
+    db: effectiveDb,
     cloudSummary,
     autoSyncEnabled,
     quotaExceeded,
-    pendingOfflineVotes,
+    pendingOfflineVotes: schoolPendingOfflineVotes,
     seedTimestamp: SEED_TIMESTAMP,
   });
+
+  const resolvedPlatformLogo = resolvePlatformLogoUrl(masterSettings);
+  const currentContextTitle = isSchoolSession
+    ? effectiveBranding.schoolName
+    : masterSettings.platformTitle || 'E-VOTING PENGURUS OSIS';
+  const currentContextLogo = isSchoolSession ? effectiveBranding.logoUrl : resolvedPlatformLogo;
 
   return (
     <>
       <GasAutoSyncController
+        activeSchoolId={activeSchoolId}
         db={db}
         immediatePushCounter={immediateGasPushCounter}
         onRemoteDb={handleGasRemoteDb}
       />
       {showIntro && (
         <SplashIntro
-          schoolName={db.settings.schoolName}
-          logoUrl={db.settings.logoUrl}
+          schoolName={splashSchoolTitle}
+          logoUrl={currentContextLogo}
+          isPlatformContext={!isSchoolSession}
           onComplete={handleSplashComplete}
         />
       )}
 
       {view === 'MONITOR' && (
         <LiveMonitor
-          db={db}
+          db={effectiveDb}
           summaryOverride={effectiveSummaryOverride}
           onToggleSecretMode={handleToggleSecretMode}
           onBack={handleBackFromMonitor}
@@ -1501,8 +2255,9 @@ function AppContent() {
       {view === 'VOTER' && activeVoter && (
         <VoterPortal
           voter={activeVoter}
-          candidates={db.candidates}
-          settings={db.settings}
+          candidates={effectiveDb.candidates}
+          settings={effectiveDb.settings}
+          backgroundAnimation={effectiveDb.settings.theme?.backgroundAnimation}
           onCastVote={handleCastVote}
           onLogout={handleVoterLogout}
         />
@@ -1510,9 +2265,23 @@ function AppContent() {
 
       {view === 'ADMIN' && activeAdmin && (
         <AdminPanel
-          db={db}
+          db={isMasterAdminUser(activeAdmin) ? db : effectiveDb}
           currentAdmin={activeAdmin}
+          schools={schools}
+          activeSchoolId={activeSchoolId}
+          activeSchool={activeSchool}
+          entitlements={schoolEntitlements}
+          masterSettings={masterSettings}
+          proPackages={proPackages}
+          proPaymentMethods={proPaymentMethods}
+          proRequests={proRequests}
+          supportMessages={supportMessages}
+          externalTabRequest={externalAdminTabRequest}
           summaryOverride={effectiveSummaryOverride}
+          onSwitchSchool={handleSwitchActiveSchool}
+          onChangeSchoolStatus={handleChangeSchoolStatus}
+          onDeleteSchool={handleDeleteSchool}
+          onSaveMasterSettings={handleSaveMasterSettings}
           onUpdateVoters={handleUpdateVoters}
           onImportCsvVoters={handleImportCsvVoters}
           onEditVoter={handleEditVoter}
@@ -1521,6 +2290,18 @@ function AppContent() {
           onUpdateSettings={handleUpdateSettings}
           onRestoreFromCloud={handleRestoreFromCloud}
           onResetElection={handleResetElection}
+          onClaimProDemo={handleClaimProDemo}
+          onSubmitProRequest={handleSubmitProRequest}
+          onReviewProRequest={handleReviewProRequest}
+          onMarkProNotificationsRead={handleMarkProNotificationsRead}
+          onSaveProConfig={handleSaveProConfig}
+          onSetSchoolPlan={handleSetSchoolPlan}
+          onSendChatMessage={handleSendChatMessage}
+          onMarkChatRead={handleMarkChatRead}
+          onRequestProUpgrade={(featureName, description, customOpenPro) =>
+            setProUpgradePrompt({ isOpen: true, featureName, description, customOpenPro })
+          }
+          onOpenVoterPortal={() => setView('LOGIN')}
           onOpenLiveMonitor={handleOpenLiveMonitor}
           onRefreshApp={handleAppRefresh}
           isRefreshingApp={isRefreshingApp}
@@ -1529,57 +2310,138 @@ function AppContent() {
         />
       )}
 
-      {view === 'ADMIN_LOGIN' && (
+      {(view === 'ADMIN_LOGIN' ||
+        (!activeAdmin &&
+          (view === 'LOGIN' || view === 'ADMIN' || (view === 'VOTER' && !activeVoter)))) && (
         <AdminLoginPage
-          db={db}
+          schools={schools}
+          masterSettings={masterSettings}
+          initialMode={adminLoginInitialMode}
+          onRegisterSchool={handleRegisterSchool}
           onAdminLogin={handleAdminLogin}
-          onDbUpdated={commitDb}
-          onBackToVoterPortal={() => setView('LOGIN')}
-          onOpenLiveMonitor={handleOpenLiveMonitor}
+          onDbUpdatedForSchool={(targetSchoolId, nextDb) => {
+            saveDatabase(nextDb, false, targetSchoolId);
+            if (targetSchoolId === activeSchoolIdRef.current) {
+              setDb(nextDb);
+              setLocalMutationCounter((c) => c + 1);
+            }
+            void emitHybridSignalAfterMutation();
+          }}
           onNotify={notify}
         />
       )}
 
-      {(view === 'LOGIN' ||
-        (view === 'VOTER' && !activeVoter) ||
-        (view === 'ADMIN' && !activeAdmin)) && (
-        <LoginPortal
-          db={db}
-          cloudSummary={cloudSummary}
-          summaryOverride={effectiveSummaryOverride}
-          pendingOfflineVotes={pendingOfflineVotes}
-          onCloudLookupVoter={user && !quotaExceeded ? handleCloudLookupVoter : undefined}
-          onVoterLogin={handleVoterLogin}
-          onOpenAdminLogin={() => setView('ADMIN_LOGIN')}
-          onOpenLiveMonitor={handleOpenLiveMonitor}
-          onNotify={notify}
+      {activeAdmin &&
+        (view === 'LOGIN' || (view === 'VOTER' && !activeVoter)) && (
+          <LoginPortal
+            db={effectiveDb}
+            activeSchoolId={activeSchoolId}
+            canUseQrLogin={schoolEntitlements.canUseQrLogin}
+            canUseLiveMonitor={schoolEntitlements.canUseLiveMonitor}
+            backgroundAnimation={effectiveDb.settings.theme?.backgroundAnimation}
+            cloudSummary={cloudSummary}
+            summaryOverride={effectiveSummaryOverride}
+            pendingOfflineVotes={schoolPendingOfflineVotes}
+            onCloudLookupVoter={autoSyncEnabled && !quotaExceeded ? handleCloudLookupVoter : undefined}
+            onVoterLogin={handleVoterLogin}
+            onOpenAdminPanel={handleVerifyAndOpenAdminPanel}
+            onOpenLiveMonitor={handleOpenLiveMonitor}
+            onLogout={handleAdminLogout}
+            onNotify={notify}
+          />
+        )}
+
+      {!showIntro &&
+        !transitionOverlay &&
+        activeAdmin &&
+        !isMasterAdminUser(activeAdmin) &&
+        activeAdmin.role === 'SUPERADMIN' &&
+        (view === 'LOGIN' || view === 'ADMIN') &&
+        shouldPromptProDemo(activeSchool) && (
+          <ProDemoOfferModal
+            isOpen={true}
+            schoolName={activeSchool?.schoolName || effectiveBranding.schoolName}
+            onAcceptDemo={handleClaimProDemo}
+            onDeclineDemo={handleDeclineProDemo}
+          />
+        )}
+
+      {proUpgradePrompt?.isOpen && activeAdmin && (
+        <ProUpgradeModal
+          isOpen={true}
+          featureName={proUpgradePrompt.featureName}
+          description={proUpgradePrompt.description}
+          userRole={activeAdmin.role}
+          canClaimDemo={
+            activeAdmin.role === 'SUPERADMIN' && shouldPromptProDemo(activeSchool)
+          }
+          onClose={() => setProUpgradePrompt(null)}
+          onOpenProMenu={() => {
+            const customFn = proUpgradePrompt.customOpenPro;
+            setProUpgradePrompt(null);
+            if (customFn) {
+              customFn();
+            } else {
+              setView('ADMIN');
+              setExternalAdminTabRequest({ tab: 'school_pro', nonce: Date.now() });
+            }
+          }}
+          onClaimDemo={() => {
+            setProUpgradePrompt(null);
+            void handleClaimProDemo();
+          }}
         />
       )}
 
-      <ScrollToTopButton resetKey={`${view}:${activeVoterId || ''}:${activeAdminId || ''}`} />
+      <ScrollToTopButton resetKey={`${view}:${activeSchoolId}:${activeVoterId || ''}:${activeAdminId || ''}`} />
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       <LoadingOverlay
-        visible={isRefreshingApp || Boolean(logoutLoadingLabel)}
-        variant={isRefreshingApp ? 'fullscreen' : 'card'}
-        label={isRefreshingApp ? 'Memuat Ulang Halaman Aplikasi...' : logoutLoadingLabel || ''}
-        schoolName={db.settings.schoolName}
-        logoUrl={db.settings.logoUrl}
-        durationMs={3000}
+        visible={isRefreshingApp || Boolean(transitionOverlay)}
+        variant="fullscreen"
+        label={
+          isRefreshingApp
+            ? 'Memuat Ulang Halaman Aplikasi...'
+            : transitionOverlay?.label || 'Memproses...'
+        }
+        eyebrow={
+          isRefreshingApp
+            ? 'MEMUAT ULANG SISTEM'
+            : transitionOverlay?.eyebrow || 'MEMPROSES AKSES'
+        }
+        subtitle={
+          isRefreshingApp
+            ? `Menyegarkan seluruh halaman ${currentContextTitle}...`
+            : transitionOverlay?.subtitle
+        }
+        schoolName={
+          isRefreshingApp
+            ? currentContextTitle
+            : transitionOverlay?.schoolName || currentContextTitle
+        }
+        logoUrl={isRefreshingApp ? currentContextLogo : transitionOverlay?.logoUrl}
+        isPlatformContext={
+          isRefreshingApp ? !isSchoolSession : transitionOverlay?.isPlatformContext ?? false
+        }
+        durationMs={isRefreshingApp ? 3000 : transitionOverlay?.durationMs || 800}
       />
     </>
   );
 }
 
 function GasAutoSyncController({
+  activeSchoolId,
   db,
   immediatePushCounter,
   onRemoteDb,
 }: {
+  activeSchoolId: string;
   db: DatabaseState;
   immediatePushCounter: number;
   onRemoteDb: (remoteDb: DatabaseState) => void;
 }) {
   const [gasConfig, setGasConfig] = useState<GasConfig>(() => loadGasConfig());
+  const activeSchoolIdRef = useRef(activeSchoolId);
+  activeSchoolIdRef.current = activeSchoolId;
   const dbRef = useRef(db);
   dbRef.current = db;
   const gasConfigRef = useRef(gasConfig);
@@ -1590,6 +2452,10 @@ function GasAutoSyncController({
   const gasSyncInFlightRef = useRef<boolean>(false);
   const pushPendingRef = useRef<boolean>(false);
   const lastImmediateCounterRef = useRef<number>(immediatePushCounter);
+
+  useEffect(() => {
+    lastPushedRef.current = 0;
+  }, [activeSchoolId]);
 
   useEffect(() => {
     const handler = (e: Event) => {
@@ -1605,8 +2471,12 @@ function GasAutoSyncController({
   }, []);
 
   const syncWithGas = useCallback(async () => {
+    const schoolId = activeSchoolIdRef.current;
     const cfg = gasConfigRef.current;
     if (!cfg.autoSync || !isValidGasWebAppUrl(cfg.webAppUrl)) return;
+    if (schoolId !== CANONICAL_DEFAULT_SCHOOL_ID && cfg.webAppUrl === DEFAULT_GAS_WEB_APP_URL) {
+      return;
+    }
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     if (gasSyncInFlightRef.current || pushPendingRef.current) return;
 
@@ -1614,8 +2484,10 @@ function GasAutoSyncController({
     try {
       const res = await gasPullState(cfg.webAppUrl);
       if (!res?.ok || !res.db || pushPendingRef.current) return;
+      if (schoolId !== activeSchoolIdRef.current) return;
+      if (res.db.schoolId && res.db.schoolId !== schoolId) return;
 
-      const remoteNormalized = normalizeDatabase(res.db);
+      const remoteNormalized = normalizeDatabase(res.db, schoolId);
       const currentLocal = dbRef.current;
       const action = resolveGasSyncAction({
         localLastUpdated: currentLocal.lastUpdated,
@@ -1626,9 +2498,9 @@ function GasAutoSyncController({
       if (action === 'PULL_REMOTE') {
         const reconciled = reconcilePendingVotesIntoDb(
           remoteNormalized,
-          loadPendingOfflineVotes()
+          filterOfflineVotesBySchool(loadPendingOfflineVotes(), schoolId)
         );
-        const saved = saveDatabase(reconciled, true);
+        const saved = saveDatabase(reconciled, true, schoolId);
         lastPushedRef.current = saved.lastUpdated;
         onRemoteDbRef.current(saved);
         saveGasConfig({ ...cfg, lastSyncedAt: Date.now() });
@@ -1647,12 +2519,18 @@ function GasAutoSyncController({
   // Automatic initial pull & periodic sync on startup + focus/online/visibility (works on Netlify too)
   useEffect(() => {
     if (!gasConfig.autoSync || !isValidGasWebAppUrl(gasConfig.webAppUrl)) return;
+    if (
+      activeSchoolId !== CANONICAL_DEFAULT_SCHOOL_ID &&
+      gasConfig.webAppUrl === DEFAULT_GAS_WEB_APP_URL
+    ) {
+      return;
+    }
 
     void syncWithGas();
 
     const intervalId = window.setInterval(() => {
       void syncWithGas();
-    }, 10000);
+    }, 6000);
 
     const handleResume = () => {
       if (document.visibilityState === 'visible') {
@@ -1662,27 +2540,50 @@ function GasAutoSyncController({
     const handleFocusOrOnline = () => {
       void syncWithGas();
     };
+    const handlePageHide = () => {
+      const schoolId = activeSchoolIdRef.current;
+      const currentLocal = dbRef.current;
+      const cfg = gasConfigRef.current;
+      if (
+        cfg.autoSync &&
+        isValidGasWebAppUrl(cfg.webAppUrl) &&
+        !(schoolId !== CANONICAL_DEFAULT_SCHOOL_ID && cfg.webAppUrl === DEFAULT_GAS_WEB_APP_URL) &&
+        currentLocal.lastUpdated !== SEED_TIMESTAMP &&
+        currentLocal.lastUpdated !== lastPushedRef.current
+      ) {
+        lastPushedRef.current = currentLocal.lastUpdated;
+        void gasPushState(cfg.webAppUrl, currentLocal).catch(() => {});
+      }
+    };
 
     window.addEventListener('online', handleFocusOrOnline);
     window.addEventListener('focus', handleFocusOrOnline);
+    window.addEventListener('pagehide', handlePageHide);
     document.addEventListener('visibilitychange', handleResume);
 
     return () => {
       window.clearInterval(intervalId);
       window.removeEventListener('online', handleFocusOrOnline);
       window.removeEventListener('focus', handleFocusOrOnline);
+      window.removeEventListener('pagehide', handlePageHide);
       document.removeEventListener('visibilitychange', handleResume);
     };
-  }, [gasConfig.autoSync, gasConfig.webAppUrl, syncWithGas]);
+  }, [activeSchoolId, gasConfig.autoSync, gasConfig.webAppUrl, syncWithGas]);
 
   // Automatic push when local state changes (immediate on vote/reset/import, debounced otherwise)
   useEffect(() => {
     if (!gasConfig.autoSync || !isValidGasWebAppUrl(gasConfig.webAppUrl)) return;
+    if (
+      activeSchoolId !== CANONICAL_DEFAULT_SCHOOL_ID &&
+      gasConfig.webAppUrl === DEFAULT_GAS_WEB_APP_URL
+    ) {
+      return;
+    }
     if (db.lastUpdated === SEED_TIMESTAMP || db.lastUpdated === lastPushedRef.current) return;
 
     const isImmediate = immediatePushCounter !== lastImmediateCounterRef.current;
     lastImmediateCounterRef.current = immediatePushCounter;
-    const delayMs = isImmediate ? 120 : 1200;
+    const delayMs = isImmediate ? 100 : 450;
 
     pushPendingRef.current = true;
     const timer = window.setTimeout(async () => {
@@ -1701,7 +2602,7 @@ function GasAutoSyncController({
       pushPendingRef.current = false;
       window.clearTimeout(timer);
     };
-  }, [db.lastUpdated, immediatePushCounter, gasConfig]);
+  }, [activeSchoolId, db.lastUpdated, immediatePushCounter, gasConfig]);
 
   return null;
 }

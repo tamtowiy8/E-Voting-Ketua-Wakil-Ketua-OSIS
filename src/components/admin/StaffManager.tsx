@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react';
 import {
   Download,
   Edit3,
+  Eye,
+  EyeOff,
   Loader2,
   Plus,
   QrCode,
@@ -18,6 +20,11 @@ import {
   renderAdminQrCardPngDataUrl,
 } from '../../utils/adminQr';
 import { ensureAdminQrTokens, generateAdminQrToken, generateId } from '../../utils/electionLogic';
+import {
+  createPasswordHash,
+  filterPanitiaForSchoolAdmin,
+  formatAdminRoleLabel,
+} from '../../utils/schoolRegistry';
 
 interface StaffManagerProps {
   admins: AdminUser[];
@@ -41,11 +48,14 @@ export function StaffManager({
   const [username, setUsername] = useState('');
   const [fullName, setFullName] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [whatsappNumber, setWhatsappNumber] = useState('');
   const [role, setRole] = useState<AdminRole>('ADMIN');
   const [deleteTarget, setDeleteTarget] = useState<AdminUser | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
+
+  const visibleAdmins = filterPanitiaForSchoolAdmin(admins);
 
   const [qrPreviewAdmin, setQrPreviewAdmin] = useState<AdminUser | null>(null);
   const [qrPreviewDataUrl, setQrPreviewDataUrl] = useState<string>('');
@@ -114,7 +124,7 @@ export function StaffManager({
       onNotify(
         'success',
         'QR Login Panitia Diunduh',
-        `Kartu QR untuk ${readyAdmin.fullName} (${readyAdmin.role}) disimpan sebagai ${filename}.`
+        `Kartu QR untuk ${readyAdmin.fullName} (${formatAdminRoleLabel(readyAdmin.role)}) disimpan sebagai ${filename}.`
       );
     } catch {
       onNotify('error', 'Gagal Mengunduh QR', 'Terjadi kesalahan saat membuat gambar Kartu QR Panitia.');
@@ -151,6 +161,7 @@ export function StaffManager({
     setUsername('');
     setFullName('');
     setPassword('');
+    setShowPassword(false);
     setWhatsappNumber('');
     setRole('ADMIN');
     setShowFormModal(true);
@@ -160,9 +171,10 @@ export function StaffManager({
     setEditingAdmin(admin);
     setUsername(admin.username);
     setFullName(admin.fullName);
-    setPassword(admin.password);
+    setPassword(admin.password.startsWith('sha256$') ? '' : admin.password);
+    setShowPassword(false);
     setWhatsappNumber(admin.whatsappNumber || '');
-    setRole(admin.role);
+    setRole(admin.role === 'SUPERADMIN' ? 'SUPERADMIN' : 'ADMIN');
     setShowFormModal(true);
   };
 
@@ -173,7 +185,11 @@ export function StaffManager({
     const fn = fullName.trim();
     const wa = whatsappNumber.trim();
     const waDigits = wa.replace(/\D/g, '');
-    if (!u || !fn || password.length < 4) {
+    const keepingExistingHash = Boolean(
+      editingAdmin && editingAdmin.password.startsWith('sha256$') && password.length === 0
+    );
+
+    if (!u || !fn || (!keepingExistingHash && password.length < 4)) {
       onNotify(
         'error',
         'Data Akun Tidak Valid',
@@ -190,7 +206,7 @@ export function StaffManager({
       return;
     }
 
-    const duplicateUsername = admins.some(
+    const duplicateUsername = visibleAdmins.some(
       (a) => a.username.toLowerCase() === u.toLowerCase() && a.id !== editingAdmin?.id
     );
     if (duplicateUsername) {
@@ -198,28 +214,34 @@ export function StaffManager({
       return;
     }
 
+    const nextRole: AdminRole = role === 'SUPERADMIN' ? 'SUPERADMIN' : 'ADMIN';
+
     if (editingAdmin) {
-      const superCount = admins.filter((a) => a.role === 'SUPERADMIN').length;
-      if (editingAdmin.role === 'SUPERADMIN' && role !== 'SUPERADMIN' && superCount <= 1) {
+      const superCount = visibleAdmins.filter((a) => a.role === 'SUPERADMIN').length;
+      if (editingAdmin.role === 'SUPERADMIN' && nextRole !== 'SUPERADMIN' && superCount <= 1) {
         onNotify(
           'error',
           'Tidak Diizinkan',
-          'Sistem harus memiliki minimal satu akun dengan peran SuperAdmin.'
+          'Sekolah harus memiliki minimal satu akun dengan peran Admin Sekolah.'
         );
         return;
       }
 
+      const nextPassword = keepingExistingHash
+        ? editingAdmin.password
+        : createPasswordHash(password);
+
       setIsSaving(true);
       window.setTimeout(() => {
-        const nextAdmins = admins.map((a) =>
+        const nextAdmins = visibleAdmins.map((a) =>
           a.id === editingAdmin.id
             ? {
                 ...a,
                 username: u,
                 fullName: fn,
-                password,
+                password: nextPassword,
                 whatsappNumber: wa,
-                role,
+                role: nextRole,
                 qrToken: a.qrToken?.trim() || generateAdminQrToken(),
               }
             : a
@@ -228,7 +250,7 @@ export function StaffManager({
         onSaveAdmins(
           nextAdmins,
           'UPDATE_ADMIN',
-          `Memperbarui akun pengelola ${fn} (@${u}, ${role}).`
+          `Memperbarui akun pengelola ${fn} (@${u}, ${formatAdminRoleLabel(nextRole)}).`
         );
         setIsSaving(false);
         setShowFormModal(false);
@@ -242,22 +264,26 @@ export function StaffManager({
       const created: AdminUser = {
         id: generateId('adm'),
         username: u,
-        password,
+        password: createPasswordHash(password),
         fullName: fn,
         whatsappNumber: wa,
-        role,
+        role: nextRole,
         qrToken: generateAdminQrToken(),
         createdAt: new Date().toISOString(),
       };
 
       onSaveAdmins(
-        [...admins, created],
+        [...visibleAdmins, created],
         'ADD_ADMIN',
-        `Menambahkan akun ${role}: ${fn} (@${u}).`
+        `Menambahkan akun ${formatAdminRoleLabel(nextRole)}: ${fn} (@${u}).`
       );
       setIsSaving(false);
       setShowFormModal(false);
-      onNotify('success', 'Akun Panitia Dibuat', `Akun ${fn} (${role}) siap digunakan.`);
+      onNotify(
+        'success',
+        'Akun Panitia Dibuat',
+        `Akun ${fn} (${formatAdminRoleLabel(nextRole)}) siap digunakan.`
+      );
     }, 350);
   };
 
@@ -269,9 +295,9 @@ export function StaffManager({
       return;
     }
 
-    const superCount = admins.filter((a) => a.role === 'SUPERADMIN').length;
+    const superCount = visibleAdmins.filter((a) => a.role === 'SUPERADMIN').length;
     if (deleteTarget.role === 'SUPERADMIN' && superCount <= 1) {
-      onNotify('error', 'Tidak Diizinkan', 'Sistem harus memiliki minimal satu SuperAdmin.');
+      onNotify('error', 'Tidak Diizinkan', 'Sekolah harus memiliki minimal satu Admin Sekolah.');
       setDeleteTarget(null);
       return;
     }
@@ -279,7 +305,7 @@ export function StaffManager({
     setIsDeleting(true);
     const target = deleteTarget;
     window.setTimeout(() => {
-      const next = admins.filter((a) => a.id !== target.id);
+      const next = visibleAdmins.filter((a) => a.id !== target.id);
       onSaveAdmins(
         next,
         'DELETE_ADMIN',
@@ -297,8 +323,8 @@ export function StaffManager({
         <div>
           <h2 className="text-lg font-extrabold text-slate-900">Manajemen Akun Panitia</h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Kelola akun SuperAdmin &amp; Admin serta unduh Kartu QR Login Panitia untuk masuk cepat
-            tanpa perlu mengganti kata sandi saat lupa password.
+            Kelola akun Admin Sekolah &amp; Panitia serta unduh Kartu QR Login Panitia untuk masuk
+            cepat tanpa perlu mengganti kata sandi saat lupa password.
           </p>
         </div>
         <button
@@ -326,7 +352,7 @@ export function StaffManager({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-sm">
-              {admins.map((a) => (
+              {visibleAdmins.map((a) => (
                 <tr key={a.id} className="hover:bg-slate-50/70">
                   <td className="py-3.5 px-4 font-semibold text-slate-900">
                     {a.fullName}
@@ -345,7 +371,7 @@ export function StaffManager({
                       }`}
                     >
                       <Shield className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>{a.role}</span>
+                      <span>{formatAdminRoleLabel(a.role)}</span>
                     </span>
                   </td>
                   <td className="py-3.5 px-4">
@@ -477,14 +503,28 @@ export function StaffManager({
                 <label htmlFor="adm-pass" className="block text-xs font-bold text-slate-700 mb-1">
                   Kata Sandi
                 </label>
-                <input
-                  id="adm-pass"
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Minimal 4 karakter"
-                  className="w-full h-10 px-3 rounded-xl border border-slate-300 text-sm"
-                />
+                <div className="relative">
+                  <input
+                    id="adm-pass"
+                    type={showPassword ? 'text' : 'password'}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder={
+                      editingAdmin?.password.startsWith('sha256$')
+                        ? 'Kosongkan jika tidak mengubah kata sandi'
+                        : 'Minimal 4 karakter'
+                    }
+                    className="w-full h-10 pl-3 pr-10 rounded-xl border border-slate-300 text-sm"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? 'Sembunyikan kata sandi' : 'Tampilkan kata sandi'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-500 hover:text-slate-800 cursor-pointer"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </div>
 
               <div>
@@ -497,8 +537,8 @@ export function StaffManager({
                   onChange={(e) => setRole(e.target.value as AdminRole)}
                   className="w-full h-10 px-3 rounded-xl border border-slate-300 text-sm bg-white"
                 >
-                  <option value="ADMIN">Admin (Panitia DPT &amp; Ringkasan)</option>
-                  <option value="SUPERADMIN">SuperAdmin (Akses Penuh)</option>
+                  <option value="ADMIN">Panitia (DPT &amp; Ringkasan)</option>
+                  <option value="SUPERADMIN">Admin Sekolah (Akses Penuh)</option>
                 </select>
               </div>
 
@@ -608,7 +648,7 @@ export function StaffManager({
               <div className="text-center">
                 <p className="text-base font-extrabold text-slate-900">{qrPreviewAdmin.fullName}</p>
                 <p className="text-xs font-mono font-bold text-[var(--app-secondary)] mt-0.5">
-                  {qrPreviewAdmin.role} · @{qrPreviewAdmin.username}
+                  {formatAdminRoleLabel(qrPreviewAdmin.role)} · @{qrPreviewAdmin.username}
                 </p>
               </div>
 

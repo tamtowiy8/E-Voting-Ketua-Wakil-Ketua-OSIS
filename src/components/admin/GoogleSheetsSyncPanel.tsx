@@ -23,13 +23,10 @@ import {
 } from 'lucide-react';
 import { useFirebaseAuth } from '../../context/FirebaseContext';
 import {
-  deleteSheetLinkFromFirestore,
   FIRESTORE_DATABASE_ID,
   FIRESTORE_PROJECT_ID,
-  loadElectionFromFirestore,
-  saveSheetLinkToFirestore,
-  subscribeSheetLinks,
-  syncElectionToFirestore,
+  publishHybridSyncSignal,
+  sanitizeDocId,
   type SheetLinkDoc,
 } from '../../services/firebaseClient';
 import type { DatabaseState, Voter } from '../../types/evoting';
@@ -63,7 +60,60 @@ import {
   updateExistingSpreadsheet,
   type SpreadsheetMeta,
 } from '../../utils/googleSheets';
+import { apiFetchLatestState, apiRestoreDatabase } from '../../utils/storage';
 import { GoogleSignInButton } from '../GoogleSignInButton';
+
+const SHEET_LINKS_STORAGE_KEY = 'osis_evoting_sheet_links_v1';
+
+function loadSavedSheetLinks(ownerId?: string): SheetLinkDoc[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(SHEET_LINKS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as SheetLinkDoc[];
+    if (!Array.isArray(parsed)) return [];
+    return ownerId ? parsed.filter((l) => !l.ownerId || l.ownerId === ownerId) : parsed;
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalSheetLink(
+  ownerId: string,
+  link: Omit<SheetLinkDoc, 'id' | 'ownerId' | 'updatedAt'> & { id?: string }
+): SheetLinkDoc[] {
+  const spreadsheetId = sanitizeDocId(link.spreadsheetId, 'sheet');
+  const id = sanitizeDocId(link.id || `sheet_${spreadsheetId}`, 'sheet_link');
+  const nextItem: SheetLinkDoc = {
+    id,
+    ownerId,
+    spreadsheetId,
+    spreadsheetTitle: link.spreadsheetTitle,
+    sheetName: link.sheetName,
+    purpose: link.purpose,
+    spreadsheetUrl: link.spreadsheetUrl,
+    updatedAt: new Date().toISOString(),
+  };
+  const existing = loadSavedSheetLinks();
+  const next = [nextItem, ...existing.filter((item) => item.id !== id)].slice(0, 30);
+  try {
+    window.localStorage.setItem(SHEET_LINKS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage error
+  }
+  return next.filter((item) => !ownerId || item.ownerId === ownerId);
+}
+
+function removeLocalSheetLink(ownerId: string, linkId: string): SheetLinkDoc[] {
+  const existing = loadSavedSheetLinks();
+  const next = existing.filter((item) => item.id !== linkId);
+  try {
+    window.localStorage.setItem(SHEET_LINKS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage error
+  }
+  return next.filter((item) => !ownerId || item.ownerId === ownerId);
+}
 
 interface GoogleSheetsSyncPanelProps {
   db: DatabaseState;
@@ -186,30 +236,14 @@ export function GoogleSheetsSyncPanel({
     [dailyQuotaSummary.windowResetAtMs]
   );
 
-  // Attach Firestore sheetLinks listener ONLY when auth is ready, user is authenticated, and quota is not locked
+  // Load locally cached Google Sheets links for the authenticated user
   useEffect(() => {
-    if (!authReady || !user || quotaExceeded) {
-      if (!authReady || !user) {
-        setSavedLinks([]);
-      }
+    if (!authReady || !user) {
+      setSavedLinks([]);
       return;
     }
-
-    const unsubLinks = subscribeSheetLinks(
-      user,
-      (links) => setSavedLinks(links),
-      (err) => {
-        if (isFirestoreQuotaError(err)) {
-          setQuotaExceeded(true);
-        }
-        onNotify('error', 'Gagal Memuat Tautan Sheet', formatFirestoreErrorMessage(err));
-      }
-    );
-
-    return () => {
-      unsubLinks();
-    };
-  }, [authReady, user, quotaExceeded, onNotify, setQuotaExceeded]);
+    setSavedLinks(loadSavedSheetLinks(sanitizeDocId(user.uid, 'user')));
+  }, [authReady, user]);
 
   const activeHostname =
     typeof window !== 'undefined' ? window.location.hostname || 'localhost' : 'localhost';
@@ -316,17 +350,16 @@ export function GoogleSheetsSyncPanel({
     );
 
     if (user && importMeta) {
-      try {
-        await saveSheetLinkToFirestore(user, {
+      const uid = sanitizeDocId(user.uid, 'user');
+      setSavedLinks(
+        saveLocalSheetLink(uid, {
           spreadsheetId: importMeta.spreadsheetId,
           spreadsheetTitle: importMeta.title,
           sheetName: selectedImportSheet || 'Sheet1',
           purpose: 'dpt_import',
           spreadsheetUrl: importMeta.spreadsheetUrl,
-        });
-      } catch (err) {
-        console.error('Failed saving link to Firestore:', err);
-      }
+        })
+      );
     }
 
     onNotify(
@@ -346,13 +379,16 @@ export function GoogleSheetsSyncPanel({
       setExportInput(created.spreadsheetId);
 
       if (user) {
-        await saveSheetLinkToFirestore(user, {
-          spreadsheetId: created.spreadsheetId,
-          spreadsheetTitle: created.title,
-          sheetName: EXPORT_TAB_REKAP,
-          purpose: 'results_export',
-          spreadsheetUrl: created.spreadsheetUrl,
-        });
+        const uid = sanitizeDocId(user.uid, 'user');
+        setSavedLinks(
+          saveLocalSheetLink(uid, {
+            spreadsheetId: created.spreadsheetId,
+            spreadsheetTitle: created.title,
+            sheetName: EXPORT_TAB_REKAP,
+            purpose: 'results_export',
+            spreadsheetUrl: created.spreadsheetUrl,
+          })
+        );
       }
 
       onNotify(
@@ -413,13 +449,16 @@ export function GoogleSheetsSyncPanel({
         );
         setLastSyncedSheet(updated);
         if (user) {
-          await saveSheetLinkToFirestore(user, {
-            spreadsheetId: updated.spreadsheetId,
-            spreadsheetTitle: updated.title,
-            sheetName: EXPORT_TAB_REKAP,
-            purpose: 'both',
-            spreadsheetUrl: updated.spreadsheetUrl,
-          });
+          const uid = sanitizeDocId(user.uid, 'user');
+          setSavedLinks(
+            saveLocalSheetLink(uid, {
+              spreadsheetId: updated.spreadsheetId,
+              spreadsheetTitle: updated.title,
+              sheetName: EXPORT_TAB_REKAP,
+              purpose: 'both',
+              spreadsheetUrl: updated.spreadsheetUrl,
+            })
+          );
         }
         onNotify(
           'success',
@@ -437,20 +476,23 @@ export function GoogleSheetsSyncPanel({
     }
 
     if (confirmAction.type === 'SYNC_TO_CLOUD') {
-      if (!user) return;
       setCloudBusy(true);
       try {
         await clearQuotaLockAndEnableNetwork();
         setSyncStatus('syncing');
-        const res = await syncElectionToFirestore(user, db);
+        const res = await apiRestoreDatabase(db, false, db.schoolId);
+        if (!res || !res.ok) {
+          throw new Error('Gagal menyimpan data ke database Cloud SQL via Netlify Function.');
+        }
+        await publishHybridSyncSignal();
         setLastCloudSyncAt(Date.now());
         setSyncStatus('synced');
         setSyncError(null);
         setQuotaExceeded(false);
         onNotify(
           'success',
-          'Tersimpan di Firebase Firestore',
-          `${res.candidateCount} paslon, ${res.voterCount} pemilih, dan ${res.auditCount} log aktivitas tersimpan di Firebase.`
+          'Tersimpan di Cloud SQL & Sinyal Terkirim',
+          `${db.candidates.length} paslon, ${db.voters.length} pemilih, dan ${db.auditLogs.length} log aktivitas tersinkron otomatis.`
         );
       } catch (err) {
         const msg = formatFirestoreErrorMessage(err);
@@ -459,7 +501,7 @@ export function GoogleSheetsSyncPanel({
         }
         setSyncStatus('error');
         setSyncError(msg);
-        onNotify('error', 'Sinkronisasi Firestore Gagal', msg);
+        onNotify('error', 'Sinkronisasi Hybrid Gagal', msg);
       } finally {
         setCloudBusy(false);
         setConfirmAction(null);
@@ -468,22 +510,21 @@ export function GoogleSheetsSyncPanel({
     }
 
     if (confirmAction.type === 'LOAD_FROM_CLOUD') {
-      if (!user) return;
       setCloudBusy(true);
       try {
-        const loaded = await loadElectionFromFirestore(user, db);
+        const loaded = await apiFetchLatestState(db.schoolId);
         if (!loaded) {
-          onNotify('info', 'Belum Ada Data Cloud', 'Workspace Firestore Anda masih kosong.');
+          onNotify('info', 'Belum Ada Data Cloud', 'Workspace Cloud SQL sekolah ini masih kosong.');
         } else {
           onRestoreFromCloud(loaded);
           onNotify(
             'success',
-            'Data Dimuat dari Cloud',
-            `${loaded.voters.length} pemilih dan ${loaded.candidates.length} paslon dipulihkan dari Firestore.`
+            'Data Dimuat dari Cloud SQL',
+            `${loaded.voters.length} pemilih dan ${loaded.candidates.length} paslon dipulihkan dari Cloud SQL.`
           );
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Gagal memuat data dari Firestore.';
+        const msg = err instanceof Error ? err.message : 'Gagal memuat data dari Cloud SQL.';
         onNotify('error', 'Gagal Memuat Cloud', msg);
       } finally {
         setCloudBusy(false);
@@ -494,21 +535,14 @@ export function GoogleSheetsSyncPanel({
 
     if (confirmAction.type === 'DELETE_LINK') {
       if (!user) return;
-      setCloudBusy(true);
-      try {
-        await deleteSheetLinkFromFirestore(user.uid, confirmAction.link.id);
-        onNotify(
-          'info',
-          'Tautan Dihapus',
-          `Tautan "${confirmAction.link.spreadsheetTitle}" dihapus dari daftar tersimpan.`
-        );
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Gagal menghapus tautan.';
-        onNotify('error', 'Hapus Tautan Gagal', msg);
-      } finally {
-        setCloudBusy(false);
-        setConfirmAction(null);
-      }
+      const uid = sanitizeDocId(user.uid, 'user');
+      setSavedLinks(removeLocalSheetLink(uid, confirmAction.link.id));
+      onNotify(
+        'info',
+        'Tautan Dihapus',
+        `Tautan "${confirmAction.link.spreadsheetTitle}" dihapus dari riwayat.`
+      );
+      setConfirmAction(null);
     }
   };
 
@@ -526,8 +560,9 @@ export function GoogleSheetsSyncPanel({
                 Integrasi Google Sheets &amp; Firebase Cloud
               </h2>
               <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
-                Hubungkan akun Google Anda untuk mengimpor DPT dari Google Sheets, mengekspor laporan
-                pemilihan langsung ke Spreadsheet, dan menyinkronkan data ke Cloud Firestore.
+                Sinkronisasi real-time Firebase Cloud aktif otomatis tanpa perlu login. Hubungkan
+                akun Google di sini hanya bila Anda ingin mengimpor atau mengekspor langsung ke
+                Google Sheets pribadi Anda.
               </p>
             </div>
           </div>
@@ -1021,9 +1056,8 @@ export function GoogleSheetsSyncPanel({
             </div>
           ) : (
             <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600">
-              {user
-                ? 'Menyiapkan ruang penyimpanan database Firestore untuk akun Anda...'
-                : 'Klik Sign in with Google di atas agar seluruh sinkronisasi database tersimpan permanen di Firebase.'}
+              Menghubungkan &amp; menyiapkan ruang penyimpanan real-time Firestore otomatis untuk
+              seluruh perangkat (termasuk Netlify) tanpa memerlukan login Google.
             </div>
           )}
 
@@ -1404,21 +1438,21 @@ export function GoogleSheetsSyncPanel({
           <div className="flex flex-col sm:flex-row gap-2.5">
             <button
               type="button"
-              disabled={!user || cloudBusy}
+              disabled={cloudBusy}
               onClick={() => setConfirmAction({ type: 'SYNC_TO_CLOUD' })}
               className="flex-1 inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-[var(--app-primary)] hover:bg-[var(--app-secondary)] disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
             >
               <CloudUpload className="w-4 h-4" aria-hidden="true" />
-              <span>Simpan ke Firestore</span>
+              <span>Simpan ke Cloud SQL</span>
             </button>
             <button
               type="button"
-              disabled={!user || !cloudSummary || cloudBusy}
+              disabled={cloudBusy}
               onClick={() => setConfirmAction({ type: 'LOAD_FROM_CLOUD' })}
               className="flex-1 inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-800 text-xs font-bold cursor-pointer"
             >
               <CloudDownload className="w-4 h-4" aria-hidden="true" />
-              <span>Muat dari Firestore</span>
+              <span>Muat dari Cloud SQL</span>
             </button>
           </div>
         </section>
@@ -1428,7 +1462,7 @@ export function GoogleSheetsSyncPanel({
             <Link2 className="w-5 h-5 text-[var(--app-secondary)]" aria-hidden="true" />
             <div>
               <h3 className="text-base font-extrabold text-slate-900">
-                Riwayat Spreadsheet Terhubung (Firestore)
+                Riwayat Spreadsheet Terhubung
               </h3>
               <p className="text-xs text-slate-500">
                 Daftar Google Spreadsheet yang pernah disinkronkan pada akun Google Anda.

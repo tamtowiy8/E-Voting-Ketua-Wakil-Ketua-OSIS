@@ -5,19 +5,24 @@ import {
   BarChart3,
   CheckCircle2,
   CloudUpload,
+  Eye,
+  EyeOff,
   KeyRound,
   Loader2,
   Lock,
+  LogOut,
   Maximize2,
   Minimize2,
   QrCode,
   ShieldCheck,
   UserCheck,
   Vote,
+  X,
 } from 'lucide-react';
 import { SEED_TIMESTAMP } from '../data/seedData';
 import type { CloudElectionSummary } from '../services/firebaseClient';
-import type { DatabaseState, Voter } from '../types/evoting';
+import type { BackgroundAnimationId, DatabaseState, Voter } from '../types/evoting';
+import { CANONICAL_DEFAULT_SCHOOL_ID } from '../utils/schoolRegistry';
 import {
   computeStatistics,
   isWithinSchedule,
@@ -30,10 +35,16 @@ import {
 import { hasVoterPendingOfflineVote, type PendingOfflineVote } from '../utils/offlineVoteQueue';
 import { resolveEffectiveSummaryOverride } from '../utils/syncArbitration';
 import { useFullscreen } from '../utils/useFullscreen';
+import { unlockSpeechAndAudio } from '../utils/voiceNarrator';
+import { AnimatedBackground } from './AnimatedBackground';
 import { VoterQrScanner } from './VoterQrScanner';
 
 interface LoginPortalProps {
   db: DatabaseState;
+  activeSchoolId?: string;
+  canUseQrLogin?: boolean;
+  canUseLiveMonitor?: boolean;
+  backgroundAnimation?: BackgroundAnimationId;
   cloudSummary?: CloudElectionSummary | null;
   summaryOverride?: SummaryStatsOverride | null;
   pendingOfflineVotes?: PendingOfflineVote[];
@@ -41,23 +52,29 @@ interface LoginPortalProps {
     nisInput: string
   ) => Promise<{ found: boolean; voter?: Voter; alreadyVoted?: boolean } | null>;
   onVoterLogin: (voter: Voter) => void;
-  onOpenAdminLogin: () => void;
+  onOpenAdminPanel: (password: string) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
   onOpenLiveMonitor: () => void;
+  onLogout: () => void;
   onNotify: (type: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
 
 export function LoginPortal({
   db,
+  activeSchoolId = CANONICAL_DEFAULT_SCHOOL_ID,
+  canUseQrLogin = true,
+  canUseLiveMonitor = true,
+  backgroundAnimation,
   cloudSummary,
   summaryOverride,
   pendingOfflineVotes = [],
   onCloudLookupVoter,
   onVoterLogin,
-  onOpenAdminLogin,
+  onOpenAdminPanel,
   onOpenLiveMonitor,
+  onLogout,
   onNotify,
 }: LoginPortalProps) {
-  const configuredMode = resolveEffectiveVoterLoginMode(db.settings);
+  const configuredMode = canUseQrLogin ? resolveEffectiveVoterLoginMode(db.settings) : 'NISN';
   const [selectedTab, setSelectedTab] = useState<'QR_CODE' | 'NISN'>(
     configuredMode === 'NISN' ? 'NISN' : 'QR_CODE'
   );
@@ -65,6 +82,11 @@ export function LoginPortal({
   const [voterError, setVoterError] = useState<string | null>(null);
   const [logoError, setLogoError] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const [showAdminPasswordModal, setShowAdminPasswordModal] = useState(false);
+  const [panelPassword, setPanelPassword] = useState('');
+  const [showPanelPassword, setShowPanelPassword] = useState(false);
+  const [panelPasswordError, setPanelPasswordError] = useState<string | null>(null);
+  const [isVerifyingPanelPassword, setIsVerifyingPanelPassword] = useState(false);
   const { isFullscreen, toggleFullscreen } = useFullscreen();
 
   useEffect(() => {
@@ -77,6 +99,12 @@ export function LoginPortal({
   }, [configuredMode]);
 
   useEffect(() => {
+    setLogoError(false);
+    setNis('');
+    setVoterError(null);
+  }, [activeSchoolId, db.settings.logoUrl]);
+
+  useEffect(() => {
     if (pendingOfflineVotes.length === 0 && voterError && voterError.includes('tersimpan offline')) {
       setVoterError(null);
     }
@@ -86,6 +114,7 @@ export function LoginPortal({
     configuredMode === 'BOTH' ? selectedTab : configuredMode;
 
   const verifySingleVoterAndLogin = async (rawIdentifier: string, isQr: boolean) => {
+    unlockSpeechAndAudio();
     const cleanedNis = isQr ? parseVoterQrPayload(rawIdentifier) : rawIdentifier.trim();
     if (!cleanedNis) {
       const msg = isQr
@@ -193,6 +222,36 @@ export function LoginPortal({
     void verifySingleVoterAndLogin(rawPayload, true);
   };
 
+  const openPanelPasswordPrompt = () => {
+    setPanelPassword('');
+    setShowPanelPassword(false);
+    setPanelPasswordError(null);
+    setShowAdminPasswordModal(true);
+  };
+
+  const handleSubmitPanelPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isVerifyingPanelPassword) return;
+    setPanelPasswordError(null);
+    if (!panelPassword) {
+      setPanelPasswordError('Masukkan kata sandi terlebih dahulu.');
+      return;
+    }
+    setIsVerifyingPanelPassword(true);
+    try {
+      const res = await onOpenAdminPanel(panelPassword);
+      if (res.ok) {
+        setShowAdminPasswordModal(false);
+        setPanelPassword('');
+        setShowPanelPassword(false);
+      } else {
+        setPanelPasswordError(res.error || 'Kata sandi tidak cocok.');
+      }
+    } finally {
+      setIsVerifyingPanelPassword(false);
+    }
+  };
+
   const resolvedSummary =
     summaryOverride !== undefined
       ? summaryOverride
@@ -209,9 +268,10 @@ export function LoginPortal({
   const totalVoted = stats.totalVoted;
 
   return (
-    <div className="h-screen overflow-hidden flex flex-col bg-[var(--app-bg)] text-slate-900">
+    <div className="relative h-screen overflow-hidden flex flex-col bg-[var(--app-bg)] text-slate-900">
+      <AnimatedBackground animation={backgroundAnimation ?? db.settings.theme?.backgroundAnimation} />
       {/* Top Bar (Stationary Menu Bar): Brand + Proyektor, Login Admin & Live Monitor buttons */}
-      <header className="bg-white border-b border-slate-200 shrink-0 z-30">
+      <header className="relative bg-white/95 backdrop-blur-xs border-b border-slate-200 shrink-0 z-30">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-2 sm:gap-4">
           <a
             href="#top"
@@ -248,31 +308,63 @@ export function LoginPortal({
 
             <button
               type="button"
-              onClick={onOpenAdminLogin}
-              className="inline-flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-4 py-2 sm:py-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--app-primary)]"
+              onClick={openPanelPasswordPrompt}
+              data-testid="portal-panel-admin-btn"
+              aria-label="Akses Panel Admin"
+              title="Akses Panel Admin"
+              className="inline-flex items-center justify-center w-9 h-9 sm:w-10 sm:h-10 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 transition-colors shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--app-primary)]"
             >
               <ShieldCheck className="w-4 h-4 text-[var(--app-secondary)]" aria-hidden="true" />
-              <span>
-                <span className="hidden sm:inline">Login </span>Admin
-              </span>
             </button>
+
+            {canUseLiveMonitor ? (
+              <button
+                type="button"
+                onClick={onOpenLiveMonitor}
+                data-testid="portal-live-monitor-btn"
+                className="inline-flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3.5 py-2 sm:py-2.5 rounded-lg bg-[var(--app-primary)] hover:bg-[var(--app-secondary)] text-white text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-500"
+              >
+                <BarChart3 className="w-4 h-4" style={{ color: 'var(--app-accent)' }} aria-hidden="true" />
+                <span>
+                  <span className="hidden sm:inline">Live </span>Monitor
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                data-testid="portal-live-monitor-locked-btn"
+                onClick={() =>
+                  onNotify(
+                    'info',
+                    'Live Monitor Terkunci (Mode Reguler)',
+                    'Live Monitor Real-Time hanya tersedia untuk sekolah dengan Mode Pro aktif.'
+                  )
+                }
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-lg border border-slate-300 bg-slate-100 text-slate-500 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                title="Live Monitor terkunci pada Mode Reguler"
+              >
+                <Lock className="w-3.5 h-3.5 text-amber-600" aria-hidden="true" />
+                <span className="hidden sm:inline">Monitor</span>
+              </button>
+            )}
 
             <button
               type="button"
-              onClick={onOpenLiveMonitor}
-              className="inline-flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-4 py-2 sm:py-2.5 rounded-lg bg-[var(--app-primary)] hover:bg-[var(--app-secondary)] text-white text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-500"
+              onClick={onLogout}
+              data-testid="portal-logout-btn"
+              aria-label="Keluar ke Halaman Login"
+              title="Keluar ke Halaman Login"
+              className="inline-flex items-center justify-center gap-1.5 w-9 h-9 sm:w-auto sm:h-auto sm:px-3 sm:py-2.5 rounded-lg border border-slate-300 bg-white hover:bg-rose-50 hover:border-rose-200 hover:text-rose-700 text-slate-700 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-500"
             >
-              <BarChart3 className="w-4 h-4" style={{ color: 'var(--app-accent)' }} aria-hidden="true" />
-              <span>
-                <span className="hidden sm:inline">Live </span>Monitor
-              </span>
+              <LogOut className="w-4 h-4" aria-hidden="true" />
+              <span className="hidden sm:inline">Keluar</span>
             </button>
           </div>
         </div>
       </header>
 
       {/* Main Content: Scrollable Body Only */}
-      <div data-page-scroller="true" className="flex-1 min-h-0 overflow-y-auto">
+      <div data-page-scroller="true" className="relative z-10 flex-1 min-h-0 overflow-y-auto">
         <main id="top" className="min-h-full max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 lg:py-12 flex items-center">
         <div className="w-full grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-stretch">
           {/* Left Column: Institutional Overview */}
@@ -492,21 +584,131 @@ export function LoginPortal({
             </div>
 
             <div className="mt-6 pt-5 border-t border-slate-200 flex items-center justify-between gap-4">
-              <p className="text-xs text-slate-500 leading-relaxed">
-                Pantau hasil perolehan suara secara langsung tanpa perlu login.
-              </p>
-              <button
-                type="button"
-                onClick={onOpenLiveMonitor}
-                className="text-sm font-semibold text-[var(--app-secondary)] hover:text-amber-600 underline underline-offset-4 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Buka Live Monitor
-              </button>
+              {canUseLiveMonitor ? (
+                <>
+                  <p className="text-xs text-slate-500 leading-relaxed">
+                    Pantau hasil perolehan suara secara langsung tanpa perlu login.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={onOpenLiveMonitor}
+                    className="text-sm font-semibold text-[var(--app-secondary)] hover:text-amber-600 underline underline-offset-4 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Buka Live Monitor
+                  </button>
+                </>
+              ) : (
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  Gunakan NIS / NISN terdaftar untuk memberikan suara secara sah dan rahasia.
+                </p>
+              )}
             </div>
           </section>
         </div>
       </main>
       </div>
+
+      {showAdminPasswordModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="panel-admin-auth-title"
+        >
+          <div className="bg-white rounded-2xl max-w-sm w-full border border-slate-200 shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 bg-[var(--app-primary)] text-white flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <ShieldCheck className="w-5 h-5" style={{ color: 'var(--app-accent)' }} aria-hidden="true" />
+                <h2 id="panel-admin-auth-title" className="font-bold text-base">
+                  Masuk Panel Admin
+                </h2>
+              </div>
+              <button
+                type="button"
+                disabled={isVerifyingPanelPassword}
+                onClick={() => setShowAdminPasswordModal(false)}
+                aria-label="Tutup dialog kata sandi Panel Admin"
+                className="p-1.5 rounded-lg hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleSubmitPanelPassword(e)} className="p-5 space-y-4">
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Masukkan kata sandi akun sekolah atau panitia untuk membuka Panel Admin.
+              </p>
+
+              {panelPasswordError && (
+                <div
+                  role="alert"
+                  data-testid="panel-admin-password-error"
+                  className="flex items-start gap-2.5 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs"
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600 mt-0.5" aria-hidden="true" />
+                  <span className="font-medium leading-snug">{panelPasswordError}</span>
+                </div>
+              )}
+
+              <div>
+                <label
+                  htmlFor="panel-admin-password-input"
+                  className="block text-xs font-bold text-slate-700 mb-1.5"
+                >
+                  Kata Sandi
+                </label>
+                <div className="relative">
+                  <input
+                    id="panel-admin-password-input"
+                    type={showPanelPassword ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    autoFocus
+                    disabled={isVerifyingPanelPassword}
+                    value={panelPassword}
+                    onChange={(e) => setPanelPassword(e.target.value)}
+                    placeholder="Masukkan kata sandi"
+                    className="w-full min-h-[44px] pl-3.5 pr-11 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-[var(--app-secondary)] focus:border-[var(--app-secondary)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPanelPassword((prev) => !prev)}
+                    aria-label={showPanelPassword ? 'Sembunyikan kata sandi' : 'Tampilkan kata sandi'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-500 hover:text-slate-800 cursor-pointer"
+                  >
+                    {showPanelPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div className="pt-1 flex justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={isVerifyingPanelPassword}
+                  onClick={() => setShowAdminPasswordModal(false)}
+                  className="px-4 py-2 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  data-testid="panel-admin-password-submit-btn"
+                  disabled={isVerifyingPanelPassword}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[var(--app-primary)] hover:bg-[var(--app-secondary)] disabled:opacity-75 text-white text-xs font-bold cursor-pointer"
+                >
+                  {isVerifyingPanelPassword ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                      <span>Memeriksa...</span>
+                    </>
+                  ) : (
+                    <span>Masuk</span>
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

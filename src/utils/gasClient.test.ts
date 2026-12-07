@@ -122,3 +122,37 @@ test('loadGasConfig and normalizeGasConfig default to DEFAULT_GAS_WEB_APP_URL wi
   assert.equal(explicitlyPaused.autoSync, false);
 });
 
+test('gasPullState falls back to direct CORS GET with _ts cache-buster and cache: no-store when proxy returns 404 HTML', async () => {
+  const { gasPullState } = await import('./gasClient');
+  const originalFetch = globalThis.fetch;
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    calls.push({ url, init });
+    if (url.includes('/api/gas/proxy')) {
+      return new Response('<!DOCTYPE html><html>404</html>', {
+        status: 404,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    }
+    return new Response(JSON.stringify({ ok: true, db: { voters: [], candidates: [] } }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    const res = await gasPullState(DEFAULT_GAS_WEB_APP_URL);
+    assert.equal(res.ok, true);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].init?.cache, 'no-store');
+    assert.equal(calls[1].init?.cache, 'no-store');
+    const directUrl = new URL(calls[1].url);
+    assert.equal(directUrl.searchParams.get('action'), 'getState');
+    assert.match(directUrl.searchParams.get('_ts') || '', /^\d+$/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+

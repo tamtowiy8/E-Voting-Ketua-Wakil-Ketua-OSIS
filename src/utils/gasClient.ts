@@ -98,12 +98,14 @@ async function callGasDirectCors<T>(body: {
   const targetUrl = new URL(body.url.trim());
   if (body.method === 'GET') {
     targetUrl.searchParams.set('action', body.queryAction || 'ping');
+    targetUrl.searchParams.set('_ts', String(Date.now()));
   }
   let res: Response;
   try {
     res = await fetch(targetUrl.toString(), {
       method: body.method,
       redirect: 'follow',
+      cache: 'no-store',
       headers:
         body.method === 'POST'
           ? { 'Content-Type': 'text/plain;charset=utf-8' }
@@ -146,6 +148,7 @@ async function callGasProxy<T>(body: {
   try {
     const res = await fetch('/api/gas/proxy', {
       method: 'POST',
+      cache: 'no-store',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });

@@ -4,6 +4,7 @@ import {
   Edit3,
   FileSpreadsheet,
   Loader2,
+  Lock,
   Plus,
   Printer,
   QrCode,
@@ -33,6 +34,10 @@ import {
   type VoterEditPayload,
 } from '../../utils/electionLogic';
 import {
+  canAddStudentDpt,
+  type SchoolEntitlements,
+} from '../../utils/subscriptionLogic';
+import {
   downloadVoterCardsPdf,
   generateVoterQrDataUrl,
 } from '../../utils/voterCardPdf';
@@ -42,6 +47,8 @@ interface DptManagerProps {
   candidates: Candidate[];
   settings: ElectionSettings;
   isSuperAdmin: boolean;
+  entitlements?: SchoolEntitlements;
+  onRequestProUpgrade?: (featureName: string, description: string) => void;
   onSaveVoters: (nextVoters: Voter[], auditAction: string, auditDetail: string) => void;
   onImportCsvVoters?: (importedVoters: Voter[], skippedCount: number, warnings: string[]) => Promise<void> | void;
   onEditVoter: (voterId: string, payload: VoterEditPayload) => boolean;
@@ -54,13 +61,24 @@ export function DptManager({
   candidates,
   settings,
   isSuperAdmin,
+  entitlements,
+  onRequestProUpgrade,
   onSaveVoters,
   onImportCsvVoters,
   onEditVoter,
   onOpenGoogleSheets,
   onNotify,
 }: DptManagerProps) {
+  const canUseDptb = entitlements ? entitlements.canUseDptb : true;
+  const canPrintCards = entitlements ? entitlements.canPrintVoterCards : true;
+  const isProTier = entitlements ? entitlements.isPro : true;
   const [activeSubMenu, setActiveSubMenu] = useState<'DPT' | 'DPTB'>('DPT');
+
+  useEffect(() => {
+    if (!canUseDptb && activeSubMenu === 'DPTB') {
+      setActiveSubMenu('DPT');
+    }
+  }, [canUseDptb, activeSubMenu]);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [gradeFilter, setGradeFilter] = useState<'ALL' | GradeLevel>('ALL');
@@ -360,7 +378,33 @@ export function DptManager({
     [sortedCandidates, formVotedCandidateId]
   );
 
+  const triggerProPrompt = (featureName: string, description: string) => {
+    if (onRequestProUpgrade) {
+      onRequestProUpgrade(featureName, description);
+    } else {
+      onNotify('info', featureName, description);
+    }
+  };
+
   const openAddModal = (mode: 'DPT' | 'DPTB' = 'DPT') => {
+    if (mode === 'DPTB' && !canUseDptb) {
+      triggerProPrompt(
+        'Manajemen DPTb',
+        'Fitur Manajemen Daftar Pemilih Tambahan (Kepala Sekolah, Guru & Tendik) hanya tersedia pada Mode Pro.'
+      );
+      return;
+    }
+    if (mode === 'DPT' && entitlements) {
+      const capCheck = canAddStudentDpt(studentVoters.length, 1, entitlements);
+      if (!capCheck.ok) {
+        triggerProPrompt(
+          'Kapasitas DPT Siswa Tanpa Batas',
+          capCheck.reason ||
+            'Mode Reguler membatasi maksimal 36 siswa DPT. Upgrade ke Mode Pro untuk menambah lebih banyak siswa.'
+        );
+        return;
+      }
+    }
     setFormMode(mode);
     setEditingVoter(null);
     setFormNis('');
@@ -408,6 +452,18 @@ export function DptManager({
         'Gunakan keterangan selain kelas siswa (contoh: Kepala Sekolah, Guru, TENDIK).'
       );
       return;
+    }
+
+    if (!editingVoter && !isDptb && entitlements) {
+      const capCheck = canAddStudentDpt(studentVoters.length, 1, entitlements);
+      if (!capCheck.ok) {
+        setShowFormModal(false);
+        triggerProPrompt(
+          'Kapasitas DPT Siswa Tanpa Batas',
+          capCheck.reason || 'Batas 36 siswa Mode Reguler telah tercapai.'
+        );
+        return;
+      }
     }
 
     const duplicateNis = voters.some((v) => v.nis === nis && v.id !== editingVoter?.id);
@@ -511,6 +567,26 @@ export function DptManager({
         errors[0] || 'Tidak ada baris pemilih baru yang valid untuk diimpor.'
       );
       return;
+    }
+
+    if (entitlements) {
+      const importedStudentCount = added.filter((v) => !isAdditionalVoter(v)).length;
+      const capCheck = canAddStudentDpt(0, importedStudentCount, entitlements);
+      if (!capCheck.ok) {
+        triggerProPrompt(
+          'Import CSV > 36 Siswa (Mode Pro)',
+          capCheck.reason ||
+            `CSV berisi ${importedStudentCount} siswa, melebihi batas 36 siswa Mode Reguler.`
+        );
+        return;
+      }
+      if (!entitlements.canUseDptb && added.some((v) => isAdditionalVoter(v))) {
+        triggerProPrompt(
+          'Manajemen DPTb (Mode Pro)',
+          'Data CSV mengandung baris selain kelas siswa (DPTb) yang hanya tersedia pada Mode Pro.'
+        );
+        return;
+      }
     }
 
     setIsSaving(true);
@@ -666,6 +742,13 @@ export function DptManager({
   };
 
   const handlePrintVoterCards = async (targetVoters: Voter[], labelSuffix = 'Kartu-Pemilih-OSIS') => {
+    if (!canPrintCards) {
+      triggerProPrompt(
+        'Lihat & Cetak Kartu Pemilih',
+        'Fitur Lihat QR & Cetak Kartu Pemilih PDF hanya tersedia pada Mode Pro.'
+      );
+      return;
+    }
     if (isPrintingCards) return;
     if (targetVoters.length === 0) {
       onNotify('error', 'Data Pemilih Kosong', 'Tambahkan minimal satu pemilih sebelum mencetak Kartu Pemilih.');
@@ -747,14 +830,29 @@ export function DptManager({
           role="tab"
           aria-selected={activeSubMenu === 'DPTB'}
           data-testid="submenu-dptb"
-          onClick={() => setActiveSubMenu('DPTB')}
+          onClick={() => {
+            if (!canUseDptb) {
+              triggerProPrompt(
+                'Manajemen DPTb',
+                'Akses Manajemen Daftar Pemilih Tambahan (Kepala Sekolah, Guru & Tendik) hanya tersedia pada Mode Pro.'
+              );
+              return;
+            }
+            setActiveSubMenu('DPTB');
+          }}
           className={`flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
             activeSubMenu === 'DPTB'
               ? 'bg-[var(--app-primary)] text-white font-bold shadow-xs'
-              : 'text-slate-700 hover:bg-slate-100 font-semibold'
+              : !canUseDptb
+                ? 'text-slate-400 hover:bg-slate-50 font-semibold'
+                : 'text-slate-700 hover:bg-slate-100 font-semibold'
           }`}
         >
-          <UserCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+          {canUseDptb ? (
+            <UserCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+          ) : (
+            <Lock className="w-4 h-4 text-amber-600 shrink-0" aria-hidden="true" />
+          )}
           <span>Manajemen DPTb (Kepsek, Guru &amp; Tendik)</span>
           <span
             className={`font-mono text-xs tabular-nums ${
@@ -777,7 +875,9 @@ export function DptManager({
                 Manajemen Daftar Pemilih Tetap (DPT)
               </h2>
               <span className="text-xs font-semibold text-slate-500 tabular-nums">
-                {studentVoters.length} Siswa · Urut Kelas X A s.d. XII E
+                {!isProTier && entitlements
+                  ? `${studentVoters.length}/${entitlements.maxStudentDpt} Siswa (Kuota Reguler) · Urut Kelas X A s.d. XII E`
+                  : `${studentVoters.length} Siswa · Urut Kelas X A s.d. XII E`}
               </span>
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
@@ -815,13 +915,18 @@ export function DptManager({
 
             <button
               type="button"
+              data-testid="print-voter-cards-btn"
               disabled={isPrintingCards}
               onClick={() =>
                 void handlePrintVoterCards(
                   selectedIds.size > 0 ? selectedVotersList : filteredVoters
                 )
               }
-              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 disabled:opacity-65 text-amber-950 text-xs sm:text-sm font-bold transition-colors cursor-pointer whitespace-nowrap"
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl border text-xs sm:text-sm font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                canPrintCards
+                  ? 'border-amber-300 bg-amber-50 hover:bg-amber-100 disabled:opacity-65 text-amber-950'
+                  : 'border-slate-300 bg-slate-100 hover:bg-slate-200 text-slate-600'
+              }`}
             >
               {isPrintingCards ? (
                 <>
@@ -830,7 +935,11 @@ export function DptManager({
                 </>
               ) : (
                 <>
-                  <Printer className="w-4 h-4 text-amber-700" aria-hidden="true" />
+                  {canPrintCards ? (
+                    <Printer className="w-4 h-4 text-amber-700" aria-hidden="true" />
+                  ) : (
+                    <Lock className="w-4 h-4 text-amber-600" aria-hidden="true" />
+                  )}
                   <span>
                     {selectedIds.size > 0
                       ? `Cetak Kartu Pemilih (${selectedIds.size})`
@@ -1032,12 +1141,25 @@ export function DptManager({
                         <div className="inline-flex items-center gap-1">
                           <button
                             type="button"
-                            onClick={() => setQrPreviewVoter(v)}
+                            onClick={() => {
+                              if (!canPrintCards) {
+                                triggerProPrompt(
+                                  'Lihat & Cetak Kartu Pemilih',
+                                  'Pratinjau & Cetak Kartu QR Pemilih hanya tersedia pada Mode Pro.'
+                                );
+                                return;
+                              }
+                              setQrPreviewVoter(v);
+                            }}
                             aria-label={`Lihat kartu QR ${v.name}`}
-                            title="Lihat & Cetak Kartu QR Pemilih"
-                            className="p-2 rounded-lg text-slate-500 hover:text-amber-700 hover:bg-amber-50 cursor-pointer"
+                            title={canPrintCards ? 'Lihat & Cetak Kartu QR Pemilih' : 'Terkunci (Mode Pro)'}
+                            className={`p-2 rounded-lg cursor-pointer ${
+                              canPrintCards
+                                ? 'text-slate-500 hover:text-amber-700 hover:bg-amber-50'
+                                : 'text-slate-400 hover:text-amber-600 hover:bg-amber-50'
+                            }`}
                           >
-                            <QrCode className="w-4 h-4" />
+                            {canPrintCards ? <QrCode className="w-4 h-4" /> : <Lock className="w-4 h-4" />}
                           </button>
                           <button
                             type="button"
@@ -1544,7 +1666,7 @@ export function DptManager({
                             htmlFor="dpt-voted-candidate"
                             className="block text-[11px] font-bold text-slate-700 mb-1"
                           >
-                            Ubah Paslon Pilihan (Khusus SuperAdmin)
+                            Ubah Paslon Pilihan (Khusus Admin Sekolah)
                           </label>
                           <select
                             id="dpt-voted-candidate"
@@ -1565,7 +1687,7 @@ export function DptManager({
                         </div>
                       ) : (
                         <p className="text-[11px] text-slate-500 pt-1 border-t border-slate-200/80">
-                          Hanya SuperAdmin yang dapat mengubah pasangan calon yang dipilih.
+                          Hanya Admin Sekolah yang dapat mengubah pasangan calon yang dipilih.
                         </p>
                       )}
                     </div>

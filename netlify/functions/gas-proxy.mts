@@ -53,16 +53,18 @@ export default async function handler(req: Request): Promise<Response> {
     const targetUrl = new URL(rawUrl);
     if (method === 'GET') {
       targetUrl.searchParams.set('action', queryAction || 'ping');
+      targetUrl.searchParams.set('_ts', String(Date.now()));
     }
 
     const gasResponse = await fetch(targetUrl.toString(), {
       method,
       redirect: 'follow',
+      cache: 'no-store',
       signal: AbortSignal.timeout(22000),
       headers:
         method === 'POST'
           ? { 'Content-Type': 'text/plain;charset=utf-8', Accept: 'application/json' }
-          : { Accept: 'application/json' },
+          : { Accept: 'application/json', 'Cache-Control': 'no-cache' },
       body: method === 'POST' ? JSON.stringify(body.payload ?? {}) : undefined,
     });
 

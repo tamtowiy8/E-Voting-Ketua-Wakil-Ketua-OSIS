@@ -3,38 +3,330 @@ import type {
   AdminRole,
   AdminUser,
   Candidate,
+  ChatSenderRole,
   DatabaseState,
   ElectionSettings,
+  MasterPlatformSettings,
+  ProPackage,
+  ProPaymentMethod,
+  ProUpgradeRequest,
+  SchoolAccount,
+  SchoolPlanTier,
+  SchoolStatus,
+  SupportChatMessage,
   VoteReceipt,
   Voter,
 } from '../types/evoting';
-import { DEFAULT_THEME } from './theme';
+import { DEFAULT_PAYMENT_METHODS, DEFAULT_PRO_PACKAGES } from './subscriptionLogic';
+import { DEFAULT_THEME, resolveTheme } from './theme';
 import {
+  filterOfflineVotesBySchool,
   loadPendingOfflineVotes,
   reconcilePendingVotesIntoDb,
 } from './offlineVoteQueue';
 import { shouldAcceptServerState } from './syncArbitration';
+import {
+  CANONICAL_DEFAULT_SCHOOL_ID,
+  createInitialSchoolDatabase,
+  DEFAULT_MASTER_SETTINGS,
+  DEFAULT_SCHOOL_LOGO,
+  DEFAULT_SCHOOL_RECORD,
+  isValidSchoolId,
+  mergeSchoolRegistries,
+} from './schoolRegistry';
 
 export const STORAGE_KEY = 'osis_evoting_db_v2';
 export const SAME_TAB_EVENT = 'osis-evoting-storage-update';
 export const ADMIN_SESSION_KEY = 'osis_evoting_admin_session_v1';
+export const ACTIVE_SCHOOL_ID_KEY = 'osis_evoting_active_school_id_v1';
+export const SCHOOL_REGISTRY_KEY = 'osis_evoting_schools_v1';
+export const MASTER_SETTINGS_KEY = 'osis_evoting_master_settings_v1';
+export const PRO_PACKAGES_KEY = 'osis_evoting_pro_packages_v1';
+export const PRO_PAYMENT_METHODS_KEY = 'osis_evoting_pro_payment_methods_v1';
+export const PRO_REQUESTS_KEY = 'osis_evoting_pro_requests_v1';
+export const SUPPORT_MESSAGES_KEY = 'osis_evoting_support_messages_v1';
+export const SCHOOL_REGISTRY_EVENT = 'osis-evoting-schools-update';
 
 export interface StoredAdminSession {
   adminId: string;
+  schoolId?: string;
   adminSnapshot: AdminUser;
-  view: 'ADMIN' | 'MONITOR';
+  view: 'LOGIN' | 'ADMIN' | 'MONITOR';
   previousViewBeforeMonitor?: 'LOGIN' | 'ADMIN_LOGIN' | 'VOTER' | 'ADMIN' | 'MONITOR';
 }
 
-export function normalizeDatabase(parsed: Partial<DatabaseState> | null | undefined): DatabaseState {
-  if (!parsed || !Array.isArray(parsed.voters) || !Array.isArray(parsed.candidates)) {
-    return SEED_DATABASE;
+export function getSchoolStorageKey(schoolId: string = CANONICAL_DEFAULT_SCHOOL_ID): string {
+  const cleanId = isValidSchoolId(schoolId) ? schoolId : CANONICAL_DEFAULT_SCHOOL_ID;
+  return cleanId === CANONICAL_DEFAULT_SCHOOL_ID ? STORAGE_KEY : `${STORAGE_KEY}_${cleanId}`;
+}
+
+export function loadActiveSchoolId(): string {
+  if (typeof window === 'undefined') return CANONICAL_DEFAULT_SCHOOL_ID;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const fromQuery = (params.get('school') || '').trim();
+    if (fromQuery && isValidSchoolId(fromQuery)) {
+      window.localStorage.setItem(ACTIVE_SCHOOL_ID_KEY, fromQuery);
+      return fromQuery;
+    }
+    const stored = (window.localStorage.getItem(ACTIVE_SCHOOL_ID_KEY) || '').trim();
+    if (stored && isValidSchoolId(stored)) {
+      return stored;
+    }
+  } catch {
+    // Ignore storage access failure
   }
+  return CANONICAL_DEFAULT_SCHOOL_ID;
+}
+
+export function saveActiveSchoolId(schoolId: string): string {
+  const cleanId = isValidSchoolId(schoolId) ? schoolId : CANONICAL_DEFAULT_SCHOOL_ID;
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(ACTIVE_SCHOOL_ID_KEY, cleanId);
+      const url = new URL(window.location.href);
+      if (cleanId === CANONICAL_DEFAULT_SCHOOL_ID) {
+        url.searchParams.delete('school');
+      } else {
+        url.searchParams.set('school', cleanId);
+      }
+      window.history.replaceState({}, '', url.toString());
+    } catch {
+      // Ignore storage/history error
+    }
+  }
+  return cleanId;
+}
+
+export function loadSchoolsRegistry(): SchoolAccount[] {
+  if (typeof window === 'undefined') return [DEFAULT_SCHOOL_RECORD];
+  try {
+    const raw = window.localStorage.getItem(SCHOOL_REGISTRY_KEY);
+    if (raw === null) {
+      const initial = [DEFAULT_SCHOOL_RECORD];
+      window.localStorage.setItem(SCHOOL_REGISTRY_KEY, JSON.stringify(initial));
+      return initial;
+    }
+    const parsed = JSON.parse(raw) as SchoolAccount[];
+    if (!Array.isArray(parsed)) return [DEFAULT_SCHOOL_RECORD];
+    return mergeSchoolRegistries([], parsed);
+  } catch {
+    return [DEFAULT_SCHOOL_RECORD];
+  }
+}
+
+export function saveSchoolsRegistry(schools: SchoolAccount[]): SchoolAccount[] {
+  const merged = mergeSchoolRegistries([], schools);
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(SCHOOL_REGISTRY_KEY, JSON.stringify(merged));
+      window.dispatchEvent(new CustomEvent(SCHOOL_REGISTRY_EVENT, { detail: merged }));
+    } catch {
+      // Ignore quota error
+    }
+  }
+  return merged;
+}
+
+const STALE_LOCAL_SELF_REG_CUTOFF_MS = Date.parse('2026-12-02T02:15:00.000Z');
+
+export function loadMasterPlatformSettings(): MasterPlatformSettings {
+  if (typeof window === 'undefined') return DEFAULT_MASTER_SETTINGS;
+  try {
+    const raw = window.localStorage.getItem(MASTER_SETTINGS_KEY);
+    if (!raw) return DEFAULT_MASTER_SETTINGS;
+    const parsed = JSON.parse(raw) as Partial<MasterPlatformSettings>;
+    const updatedMs = typeof parsed.updatedAt === 'string' ? Date.parse(parsed.updatedAt) || 0 : 0;
+    const rawAllow =
+      typeof parsed.allowSelfRegistration === 'boolean'
+        ? parsed.allowSelfRegistration
+        : DEFAULT_MASTER_SETTINGS.allowSelfRegistration;
+    const rawLogo =
+      typeof parsed.platformLogoUrl === 'string' ? parsed.platformLogoUrl.trim() : '';
+    const platformLogoUrl = rawLogo.length <= 250000 ? rawLogo : '';
+    const rawSig =
+      typeof parsed.masterSignatureUrl === 'string' ? parsed.masterSignatureUrl.trim() : '';
+    const masterSignatureUrl = rawSig.length <= 250000 ? rawSig : '';
+    return {
+      ...DEFAULT_MASTER_SETTINGS,
+      ...parsed,
+      platformLogoUrl,
+      masterSignatureUrl,
+      theme: resolveTheme(parsed.theme),
+      allowSelfRegistration:
+        !rawAllow && updatedMs > 0 && updatedMs < STALE_LOCAL_SELF_REG_CUTOFF_MS
+          ? true
+          : rawAllow,
+    };
+  } catch {
+    return DEFAULT_MASTER_SETTINGS;
+  }
+}
+
+export function saveMasterPlatformSettings(
+  settings: MasterPlatformSettings
+): MasterPlatformSettings {
+  const rawLogo =
+    typeof settings.platformLogoUrl === 'string' ? settings.platformLogoUrl.trim() : '';
+  const rawSig =
+    typeof settings.masterSignatureUrl === 'string' ? settings.masterSignatureUrl.trim() : '';
+  const sanitized: MasterPlatformSettings = {
+    ...DEFAULT_MASTER_SETTINGS,
+    ...settings,
+    platformLogoUrl: rawLogo.length <= 250000 ? rawLogo : '',
+    masterSignatureUrl: rawSig.length <= 250000 ? rawSig : '',
+    theme: resolveTheme(settings.theme),
+  };
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(MASTER_SETTINGS_KEY, JSON.stringify(sanitized));
+    } catch {
+      // Ignore quota error
+    }
+  }
+  return sanitized;
+}
+
+export function loadProPackagesCache(): ProPackage[] {
+  if (typeof window === 'undefined') return DEFAULT_PRO_PACKAGES;
+  try {
+    const raw = window.localStorage.getItem(PRO_PACKAGES_KEY);
+    if (!raw) return DEFAULT_PRO_PACKAGES;
+    const parsed = JSON.parse(raw) as ProPackage[];
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed : DEFAULT_PRO_PACKAGES;
+  } catch {
+    return DEFAULT_PRO_PACKAGES;
+  }
+}
+
+export function saveProPackagesCache(items: ProPackage[]): ProPackage[] {
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(PRO_PACKAGES_KEY, JSON.stringify(items));
+    } catch {
+      // Ignore quota error
+    }
+  }
+  return items;
+}
+
+export function loadProPaymentMethodsCache(): ProPaymentMethod[] {
+  if (typeof window === 'undefined') return DEFAULT_PAYMENT_METHODS;
+  try {
+    const raw = window.localStorage.getItem(PRO_PAYMENT_METHODS_KEY);
+    if (!raw) return DEFAULT_PAYMENT_METHODS;
+    const parsed = JSON.parse(raw) as ProPaymentMethod[];
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed : DEFAULT_PAYMENT_METHODS;
+  } catch {
+    return DEFAULT_PAYMENT_METHODS;
+  }
+}
+
+export function saveProPaymentMethodsCache(items: ProPaymentMethod[]): ProPaymentMethod[] {
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(PRO_PAYMENT_METHODS_KEY, JSON.stringify(items));
+    } catch {
+      // Ignore quota error
+    }
+  }
+  return items;
+}
+
+export function loadProRequestsCache(): ProUpgradeRequest[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(PRO_REQUESTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as ProUpgradeRequest[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveProRequestsCache(items: ProUpgradeRequest[]): ProUpgradeRequest[] {
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(PRO_REQUESTS_KEY, JSON.stringify(items));
+    } catch {
+      // Ignore quota error
+    }
+  }
+  return items;
+}
+
+export function loadSupportMessagesCache(): SupportChatMessage[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(SUPPORT_MESSAGES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as SupportChatMessage[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveSupportMessagesCache(items: SupportChatMessage[]): SupportChatMessage[] {
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(SUPPORT_MESSAGES_KEY, JSON.stringify(items));
+    } catch {
+      // Ignore quota error
+    }
+  }
+  return items;
+}
+
+function getFallbackDatabaseForSchool(schoolId: string): DatabaseState {
+  const cleanId = isValidSchoolId(schoolId) ? schoolId : CANONICAL_DEFAULT_SCHOOL_ID;
+  if (cleanId === CANONICAL_DEFAULT_SCHOOL_ID) {
+    return { ...SEED_DATABASE, schoolId: CANONICAL_DEFAULT_SCHOOL_ID };
+  }
+  const schoolMatch = loadSchoolsRegistry().find((s) => s.id === cleanId);
+  if (schoolMatch) {
+    return createInitialSchoolDatabase(schoolMatch);
+  }
+  return createInitialSchoolDatabase({
+    ...DEFAULT_SCHOOL_RECORD,
+    id: cleanId,
+    schoolName: 'Sekolah Terdaftar',
+    adminUsername: 'admin',
+    status: 'verified',
+  });
+}
+
+export function normalizeDatabase(
+  parsed: Partial<DatabaseState> | null | undefined,
+  explicitSchoolId?: string
+): DatabaseState {
+  const resolvedSchoolId =
+    (explicitSchoolId && isValidSchoolId(explicitSchoolId) ? explicitSchoolId : undefined) ||
+    (parsed?.schoolId && isValidSchoolId(parsed.schoolId) ? parsed.schoolId : undefined) ||
+    CANONICAL_DEFAULT_SCHOOL_ID;
+
+  const isDefaultCanonical = resolvedSchoolId === CANONICAL_DEFAULT_SCHOOL_ID;
+
+  if (!parsed || !Array.isArray(parsed.voters) || !Array.isArray(parsed.candidates)) {
+    return getFallbackDatabaseForSchool(resolvedSchoolId);
+  }
+
+  const fallbackDb = getFallbackDatabaseForSchool(resolvedSchoolId);
+
   const rawAdmins =
     Array.isArray(parsed.admins) && parsed.admins.length > 0
       ? parsed.admins
-      : SEED_DATABASE.admins;
+      : fallbackDb.admins;
+
   const admins = rawAdmins.map((admin) => {
+    if (!isDefaultCanonical) {
+      return {
+        ...admin,
+        schoolId: resolvedSchoolId,
+        whatsappNumber: admin.whatsappNumber ?? '',
+      };
+    }
     const seedMatch = SEED_DATABASE.admins.find((s) => s.id === admin.id);
     const isLegacyDefaultSuper =
       admin.id === 'adm_super' && admin.username === 'superadmin';
@@ -50,46 +342,54 @@ export function normalizeDatabase(parsed: Partial<DatabaseState> | null | undefi
     const whatsappNumber = admin.whatsappNumber ?? seedMatch?.whatsappNumber ?? '';
     return {
       ...admin,
+      schoolId: resolvedSchoolId,
       username,
       password,
       fullName,
       whatsappNumber,
     };
   });
+
   const candidates = parsed.candidates.map((c) => {
+    if (!isDefaultCanonical) return c;
     const colorUpper = (c.accentColor || '').trim().toUpperCase();
     const shouldUpgradePaslon1Green =
       (c.id === 'paslon_1' || c.nomorUrut === 1) && (!colorUpper || colorUpper === '#1E3A5F');
     return shouldUpgradePaslon1Green ? { ...c, accentColor: '#059669' } : c;
   });
+
   const candidateIds = new Set(candidates.map((c) => c.id));
   const voters = parsed.voters.map((voter) => {
     if (!voter.hasVoted || voter.votedCandidateId) return voter;
-    const seedVoter = SEED_DATABASE.voters.find((s) => s.id === voter.id);
-    if (seedVoter?.votedCandidateId && candidateIds.has(seedVoter.votedCandidateId)) {
-      return { ...voter, votedCandidateId: seedVoter.votedCandidateId };
+    if (isDefaultCanonical) {
+      const seedVoter = SEED_DATABASE.voters.find((s) => s.id === voter.id);
+      if (seedVoter?.votedCandidateId && candidateIds.has(seedVoter.votedCandidateId)) {
+        return { ...voter, votedCandidateId: seedVoter.votedCandidateId };
+      }
     }
     return voter;
   });
+
   const rawLogo = (parsed.settings?.logoUrl || '').trim();
   const normalizedLogoUrl =
     !rawLogo || rawLogo === '/src/assets/images/school_osis_emblem_1794869431849.jpg'
-      ? SEED_DATABASE.settings.logoUrl
+      ? fallbackDb.settings.logoUrl || DEFAULT_SCHOOL_LOGO
       : rawLogo;
 
   const rawMode = parsed.settings?.voterLoginMode;
   const voterLoginMode =
     rawMode === 'QR_CODE' || rawMode === 'BOTH' || rawMode === 'NISN'
       ? rawMode
-      : SEED_DATABASE.settings.voterLoginMode || 'QR_CODE';
+      : fallbackDb.settings.voterLoginMode || 'QR_CODE';
 
   return {
+    schoolId: resolvedSchoolId,
     voters,
     candidates,
     admins,
     auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
     settings: {
-      ...SEED_DATABASE.settings,
+      ...fallbackDb.settings,
       ...(parsed.settings || {}),
       logoUrl: normalizedLogoUrl,
       voterLoginMode,
@@ -102,34 +402,51 @@ export function normalizeDatabase(parsed: Partial<DatabaseState> | null | undefi
   };
 }
 
-export function loadDatabase(): DatabaseState {
+export function loadDatabase(schoolId?: string): DatabaseState {
+  const targetSchoolId = schoolId && isValidSchoolId(schoolId) ? schoolId : loadActiveSchoolId();
+  const storageKey = getSchoolStorageKey(targetSchoolId);
+  const schoolQueue = filterOfflineVotesBySchool(loadPendingOfflineVotes(), targetSchoolId);
+
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = window.localStorage.getItem(storageKey);
     if (!raw) {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(SEED_DATABASE));
-      return SEED_DATABASE;
+      const initial = getFallbackDatabaseForSchool(targetSchoolId);
+      window.localStorage.setItem(storageKey, JSON.stringify(initial));
+      return reconcilePendingVotesIntoDb(initial, schoolQueue);
     }
     const parsed = JSON.parse(raw) as Partial<DatabaseState>;
-    const normalized = normalizeDatabase(parsed);
+    const normalized = normalizeDatabase(parsed, targetSchoolId);
     if (!parsed || !Array.isArray(parsed.voters) || !Array.isArray(parsed.candidates)) {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
+      window.localStorage.setItem(storageKey, JSON.stringify(normalized));
     }
-    return reconcilePendingVotesIntoDb(normalized, loadPendingOfflineVotes());
+    return reconcilePendingVotesIntoDb(normalized, schoolQueue);
   } catch {
-    return reconcilePendingVotesIntoDb(SEED_DATABASE, loadPendingOfflineVotes());
+    return reconcilePendingVotesIntoDb(getFallbackDatabaseForSchool(targetSchoolId), schoolQueue);
   }
 }
 
-let latestLocalSavedTs = 0;
+const latestLocalSavedTsBySchool = new Map<string, number>();
 
-export function saveDatabase(nextState: DatabaseState, preserveTimestamp = false): DatabaseState {
+export function saveDatabase(
+  nextState: DatabaseState,
+  preserveTimestamp = false,
+  schoolId?: string
+): DatabaseState {
+  const targetSchoolId =
+    (schoolId && isValidSchoolId(schoolId) ? schoolId : undefined) ||
+    (nextState.schoolId && isValidSchoolId(nextState.schoolId) ? nextState.schoolId : undefined) ||
+    loadActiveSchoolId();
+
+  const normalized = normalizeDatabase(nextState, targetSchoolId);
   const stamped: DatabaseState = {
-    ...normalizeDatabase(nextState),
-    lastUpdated: preserveTimestamp && nextState.lastUpdated ? nextState.lastUpdated : Date.now(),
+    ...normalized,
+    schoolId: targetSchoolId,
+    lastUpdated:
+      preserveTimestamp && nextState.lastUpdated ? nextState.lastUpdated : Date.now(),
   };
-  latestLocalSavedTs = stamped.lastUpdated;
+  latestLocalSavedTsBySchool.set(targetSchoolId, stamped.lastUpdated);
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(stamped));
+    window.localStorage.setItem(getSchoolStorageKey(targetSchoolId), JSON.stringify(stamped));
     window.dispatchEvent(new CustomEvent(SAME_TAB_EVENT, { detail: stamped }));
   } catch (err) {
     console.error('Gagal menyimpan database ke LocalStorage:', err);
@@ -137,12 +454,18 @@ export function saveDatabase(nextState: DatabaseState, preserveTimestamp = false
   return stamped;
 }
 
-export function subscribeDatabaseChanges(onChange: (nextState: DatabaseState) => void): () => void {
+export function subscribeDatabaseChanges(
+  onChange: (nextState: DatabaseState) => void,
+  schoolId?: string
+): () => void {
+  const resolvedId = schoolId && isValidSchoolId(schoolId) ? schoolId : loadActiveSchoolId();
+  const targetKey = getSchoolStorageKey(resolvedId);
+
   const handleStorageEvent = (e: StorageEvent) => {
-    if (e.key === STORAGE_KEY && e.newValue) {
+    if (e.key === targetKey && e.newValue) {
       try {
         const parsed = JSON.parse(e.newValue) as Partial<DatabaseState>;
-        onChange(normalizeDatabase(parsed));
+        onChange(normalizeDatabase(parsed, resolvedId));
       } catch {
         // Ignore malformed storage payload
       }
@@ -152,9 +475,11 @@ export function subscribeDatabaseChanges(onChange: (nextState: DatabaseState) =>
   const handleSameTabEvent = (e: Event) => {
     const custom = e as CustomEvent<DatabaseState>;
     if (custom.detail) {
-      onChange(normalizeDatabase(custom.detail));
+      const eventSchoolId = custom.detail.schoolId || CANONICAL_DEFAULT_SCHOOL_ID;
+      if (eventSchoolId !== resolvedId) return;
+      onChange(normalizeDatabase(custom.detail, resolvedId));
     } else {
-      onChange(loadDatabase());
+      onChange(loadDatabase(resolvedId));
     }
   };
 
@@ -167,7 +492,7 @@ export function subscribeDatabaseChanges(onChange: (nextState: DatabaseState) =>
   };
 }
 
-// Persistent Admin Session helpers (prevents accidental logout on tab refresh/sleep/reconnect)
+// Persistent Admin Session helpers
 export function loadAdminSession(): StoredAdminSession | null {
   try {
     const raw = window.localStorage.getItem(ADMIN_SESSION_KEY);
@@ -176,8 +501,14 @@ export function loadAdminSession(): StoredAdminSession | null {
     if (!parsed || !parsed.adminId || !parsed.adminSnapshot) return null;
     return {
       adminId: parsed.adminId,
+      schoolId: parsed.schoolId || parsed.adminSnapshot.schoolId || CANONICAL_DEFAULT_SCHOOL_ID,
       adminSnapshot: parsed.adminSnapshot,
-      view: parsed.view === 'MONITOR' ? 'MONITOR' : 'ADMIN',
+      view:
+        parsed.view === 'MONITOR'
+          ? 'MONITOR'
+          : parsed.view === 'LOGIN'
+            ? 'LOGIN'
+            : 'ADMIN',
       previousViewBeforeMonitor: parsed.previousViewBeforeMonitor || 'ADMIN',
     };
   } catch {
@@ -201,8 +532,41 @@ export function clearAdminSession(): void {
   }
 }
 
-// Cross-Device Server Synchronization (SSE + Fetch fallback — automatically disabled on static Netlify hosting)
-type ServerBackendStatus = 'unknown' | 'express' | 'static';
+// Hybrid Cloud SQL PostgreSQL + Netlify Functions synchronization helpers
+export interface HybridSyncResponse {
+  ok: boolean;
+  fullSync?: boolean;
+  syncTimestamp?: string;
+  schoolId?: string;
+  masterSettings?: MasterPlatformSettings;
+  schools?: SchoolAccount[];
+  deletedSchoolIds?: string[];
+  proPackages?: ProPackage[];
+  deletedProPackageIds?: string[];
+  proPaymentMethods?: ProPaymentMethod[];
+  deletedProPaymentMethodIds?: string[];
+  proRequests?: ProUpgradeRequest[];
+  supportMessages?: SupportChatMessage[];
+  db?: DatabaseState | null;
+  delta?: {
+    schoolId: string;
+    syncTimestamp: string;
+    settings?: ElectionSettings;
+    schoolResetAt?: number;
+    candidates?: Candidate[];
+    deletedCandidateIds?: string[];
+    voters?: Voter[];
+    deletedVoterIds?: string[];
+    admins?: AdminUser[];
+    deletedAdminIds?: string[];
+    auditLogs?: DatabaseState['auditLogs'];
+    workspaceUpdatedAt?: number;
+  };
+  error?: string;
+}
+
+const HYBRID_SYNC_ENDPOINT = '/.netlify/functions/sync';
+type ServerBackendStatus = 'unknown' | 'ready' | 'unavailable';
 let serverBackendStatus: ServerBackendStatus = 'unknown';
 let probeBackendPromise: Promise<boolean> | null = null;
 
@@ -212,32 +576,33 @@ function isJsonResponse(res: Response): boolean {
 }
 
 export function hasExpressBackend(): boolean {
-  return serverBackendStatus === 'express';
+  return serverBackendStatus === 'ready';
 }
 
 export async function probeServerBackend(): Promise<boolean> {
-  if (serverBackendStatus === 'express') return true;
-  if (serverBackendStatus === 'static') return false;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return false;
   }
+  if (serverBackendStatus === 'ready') return true;
   if (probeBackendPromise) {
     return probeBackendPromise;
   }
 
   probeBackendPromise = (async () => {
     try {
-      const res = await fetch('/api/health', { cache: 'no-store' });
-      if (!res.ok || !isJsonResponse(res)) {
-        serverBackendStatus = 'static';
-        return false;
-      }
-      const data = (await res.json()) as { ok?: boolean };
-      if (data && data.ok === true) {
-        serverBackendStatus = 'express';
+      const res = await fetch(`${HYBRID_SYNC_ENDPOINT}?action=lookup-voter&nis=__probe__`, {
+        cache: 'no-store',
+      });
+      if (res.ok && isJsonResponse(res)) {
+        serverBackendStatus = 'ready';
         return true;
       }
-      serverBackendStatus = 'static';
+      const healthRes = await fetch('/api/health', { cache: 'no-store' });
+      if (healthRes.ok && isJsonResponse(healthRes)) {
+        serverBackendStatus = 'ready';
+        return true;
+      }
+      serverBackendStatus = 'unavailable';
       return false;
     } catch {
       return false;
@@ -251,139 +616,48 @@ export async function probeServerBackend(): Promise<boolean> {
 
 let localMutationInFlightCount = 0;
 
-export function initServerSync(onRemoteDb: (nextDb: DatabaseState) => void): () => void {
-  let active = true;
-  let lastVersion = 0;
-  let lastAppliedTs = 0;
-  let es: EventSource | null = null;
-  let pollTimer: number | null = null;
-  let listenersAttached = false;
-
-  const applyServerPayload = (rawDb: Partial<DatabaseState> | undefined, version?: number) => {
-    if (!active || !rawDb) return;
-    const currentLocalTs = latestLocalSavedTs || loadDatabase().lastUpdated;
-    const acceptable = shouldAcceptServerState({
-      localLastUpdated: currentLocalTs,
-      incomingLastUpdated: rawDb.lastUpdated,
-      incomingVersion: version,
-      lastAppliedVersion: lastVersion,
-      seedTimestamp: SEED_TIMESTAMP,
-      localMutationInFlight: localMutationInFlightCount > 0,
-    });
-    if (!acceptable) {
-      return;
-    }
-    if (typeof version === 'number' && version > 0) {
-      lastVersion = version;
-    } else if (typeof rawDb.lastUpdated === 'number' && rawDb.lastUpdated === lastAppliedTs) {
-      return;
-    }
-    if (typeof rawDb.lastUpdated === 'number') {
-      lastAppliedTs = rawDb.lastUpdated;
-    }
-    const normalized = reconcilePendingVotesIntoDb(
-      normalizeDatabase(rawDb),
-      loadPendingOfflineVotes()
-    );
-    const saved = saveDatabase(normalized, true);
-    onRemoteDb(saved);
-  };
-
-  const fetchLatest = async () => {
-    if (!active || serverBackendStatus === 'static') return;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-    try {
-      const res = await fetch('/api/state', { cache: 'no-store' });
-      if (!res.ok || !isJsonResponse(res)) {
-        if (res.ok || res.status === 404) {
-          serverBackendStatus = 'static';
-        }
-        return;
-      }
-      const data = (await res.json()) as { db?: DatabaseState; version?: number };
-      applyServerPayload(data.db, data.version);
-    } catch {
-      // Offline / dev restart tolerance — keep local cache
-    }
-  };
-
-  const handleResume = () => {
-    if (document.visibilityState === 'visible') {
-      void fetchLatest();
-    }
-  };
-
-  void (async () => {
-    const hasServer = await probeServerBackend();
-    if (!active || !hasServer) return;
-
-    void fetchLatest();
-
-    if (typeof EventSource !== 'undefined') {
-      es = new EventSource('/api/events');
-      const handleEvent = (ev: MessageEvent) => {
-        try {
-          const data = JSON.parse(ev.data) as { db?: DatabaseState; version?: number };
-          applyServerPayload(data.db, data.version);
-        } catch {
-          // Ignore invalid JSON
-        }
-      };
-      es.addEventListener('init', handleEvent as EventListener);
-      es.addEventListener('state', handleEvent as EventListener);
-    }
-
-    pollTimer = window.setInterval(() => {
-      void fetchLatest();
-    }, 5000);
-
-    window.addEventListener('focus', fetchLatest);
-    window.addEventListener('online', fetchLatest);
-    document.addEventListener('visibilitychange', handleResume);
-    listenersAttached = true;
-  })();
-
-  return () => {
-    active = false;
-    if (pollTimer !== null) {
-      window.clearInterval(pollTimer);
-    }
-    if (listenersAttached) {
-      window.removeEventListener('focus', fetchLatest);
-      window.removeEventListener('online', fetchLatest);
-      document.removeEventListener('visibilitychange', handleResume);
-    }
-    es?.close();
-  };
+export function isLocalSyncMutationInFlight(): boolean {
+  return localMutationInFlightCount > 0;
 }
 
-async function postJson<T>(
-  url: string,
-  body: unknown,
-  syncLocalOnSuccess = true
+export function initServerSync(
+  _onRemoteDb: (nextDb: DatabaseState) => void,
+  _schoolId: string = loadActiveSchoolId()
+): () => void {
+  // Real-time synchronization is handled by the hybrid Cloud SQL + Firestore sync_signals/global listener in App.tsx.
+  return () => {};
+}
+
+async function callHybridSyncEndpoint<T>(
+  method: 'POST' | 'PUT' | 'DELETE',
+  body: Record<string, unknown>,
+  syncLocalOnSuccess = true,
+  schoolId: string = loadActiveSchoolId()
 ): Promise<T | null> {
-  if (serverBackendStatus === 'static') {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return null;
   }
   if (syncLocalOnSuccess) {
     localMutationInFlightCount += 1;
   }
   try {
-    const res = await fetch(url, {
-      method: 'POST',
+    const res = await fetch(HYBRID_SYNC_ENDPOINT, {
+      method,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
-    if (res.status >= 500) {
-      return null;
-    }
     if (!isJsonResponse(res)) {
-      if (res.status === 404 || res.ok) {
-        serverBackendStatus = 'static';
-      }
       return null;
     }
-    const data = (await res.json()) as T & { ok?: boolean; db?: DatabaseState; version?: number };
+    const data = (await res.json()) as T & {
+      ok?: boolean;
+      db?: DatabaseState;
+      syncTimestamp?: string;
+      schoolId?: string;
+    };
+    if (res.ok) {
+      serverBackendStatus = 'ready';
+    }
     if (
       syncLocalOnSuccess &&
       res.ok &&
@@ -393,11 +667,13 @@ async function postJson<T>(
       'db' in data &&
       data.db
     ) {
+      const resolvedId = data.schoolId || data.db.schoolId || schoolId;
+      const schoolQueue = filterOfflineVotesBySchool(loadPendingOfflineVotes(), resolvedId);
       const reconciled = reconcilePendingVotesIntoDb(
-        normalizeDatabase(data.db),
-        loadPendingOfflineVotes()
+        normalizeDatabase(data.db, resolvedId),
+        schoolQueue
       );
-      saveDatabase(reconciled, true);
+      saveDatabase(reconciled, true, resolvedId);
     }
     return data;
   } catch {
@@ -409,35 +685,184 @@ async function postJson<T>(
   }
 }
 
-export async function apiFetchLatestState(): Promise<DatabaseState | null> {
-  if (serverBackendStatus === 'static') {
+export async function apiFetchHybridSync(
+  schoolId: string = loadActiveSchoolId(),
+  since?: string | null
+): Promise<HybridSyncResponse | null> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return null;
   }
   try {
-    const res = await fetch('/api/state', { cache: 'no-store' });
+    const params = new URLSearchParams({ schoolId });
+    if (since && since.trim()) {
+      params.set('since', since.trim());
+    }
+    const res = await fetch(`${HYBRID_SYNC_ENDPOINT}?${params.toString()}`, {
+      cache: 'no-store',
+    });
     if (!res.ok || !isJsonResponse(res)) {
-      if (res.status === 404 || res.ok) {
-        serverBackendStatus = 'static';
-      }
       return null;
     }
-    const data = (await res.json()) as { db?: DatabaseState };
-    if (!data?.db) return null;
-    const reconciled = reconcilePendingVotesIntoDb(
-      normalizeDatabase(data.db),
-      loadPendingOfflineVotes()
-    );
-    return saveDatabase(reconciled, true);
+    const data = (await res.json()) as HybridSyncResponse;
+    if (data?.ok) {
+      serverBackendStatus = 'ready';
+    }
+    return data;
   } catch {
     return null;
   }
 }
 
+export async function apiLookupVoter(
+  nisInput: string,
+  schoolId: string = loadActiveSchoolId()
+): Promise<{ ok: boolean; found: boolean; voter?: Voter; alreadyVoted?: boolean } | null> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return null;
+  }
+  try {
+    const params = new URLSearchParams({
+      action: 'lookup-voter',
+      schoolId,
+      nis: nisInput.trim(),
+    });
+    const res = await fetch(`${HYBRID_SYNC_ENDPOINT}?${params.toString()}`, {
+      cache: 'no-store',
+    });
+    if (!res.ok || !isJsonResponse(res)) return null;
+    return (await res.json()) as {
+      ok: boolean;
+      found: boolean;
+      voter?: Voter;
+      alreadyVoted?: boolean;
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function apiFetchLatestState(
+  schoolId: string = loadActiveSchoolId()
+): Promise<DatabaseState | null> {
+  const payload = await apiFetchHybridSync(schoolId);
+  if (!payload?.ok || !payload.db) return null;
+  const schoolQueue = filterOfflineVotesBySchool(loadPendingOfflineVotes(), schoolId);
+  const reconciled = reconcilePendingVotesIntoDb(
+    normalizeDatabase(payload.db, schoolId),
+    schoolQueue
+  );
+  return saveDatabase(reconciled, true, schoolId);
+}
+
+export async function apiFetchSchools(): Promise<{
+  ok: boolean;
+  schools?: SchoolAccount[];
+} | null> {
+  const payload = await apiFetchHybridSync(loadActiveSchoolId());
+  if (!payload?.ok) return null;
+  return { ok: true, schools: payload.schools || [] };
+}
+
+export async function apiRegisterSchool(
+  school: SchoolAccount,
+  initialAdmin: AdminUser
+): Promise<{ ok: boolean; syncTimestamp?: string; school?: SchoolAccount; error?: string } | null> {
+  return callHybridSyncEndpoint(
+    'POST',
+    { action: 'REGISTER_SCHOOL', school, initialAdmin },
+    false,
+    school.id
+  );
+}
+
+export async function apiUpdateSchoolStatus(
+  schoolId: string,
+  status: SchoolStatus,
+  masterEmail: string,
+  rejectionReason?: string
+): Promise<{ ok: boolean; syncTimestamp?: string; school?: SchoolAccount; error?: string } | null> {
+  return callHybridSyncEndpoint(
+    'PUT',
+    { action: 'UPDATE_SCHOOL_STATUS', schoolId, status, masterEmail, rejectionReason },
+    false,
+    schoolId
+  );
+}
+
+export async function apiDeleteSchool(
+  schoolId: string,
+  masterEmail: string
+): Promise<{ ok: boolean; syncTimestamp?: string; error?: string } | null> {
+  return callHybridSyncEndpoint(
+    'DELETE',
+    { action: 'DELETE_SCHOOL', schoolId, masterEmail },
+    false,
+    schoolId
+  );
+}
+
+export async function apiSchoolLogin(
+  username: string,
+  password: string,
+  schoolId?: string
+): Promise<{
+  ok: boolean;
+  syncTimestamp?: string;
+  admin?: AdminUser;
+  school?: SchoolAccount;
+  db?: DatabaseState;
+  error?: string;
+} | null> {
+  return callHybridSyncEndpoint(
+    'POST',
+    { action: 'SCHOOL_LOGIN', schoolId, username, password },
+    true,
+    schoolId
+  );
+}
+
+export async function apiFetchMasterSettings(): Promise<{
+  ok: boolean;
+  settings?: MasterPlatformSettings;
+} | null> {
+  const payload = await apiFetchHybridSync(loadActiveSchoolId());
+  if (!payload?.ok) return null;
+  return { ok: true, settings: payload.masterSettings };
+}
+
+export async function apiUpdateMasterSettings(
+  settings: MasterPlatformSettings,
+  masterEmail: string
+): Promise<{
+  ok: boolean;
+  syncTimestamp?: string;
+  settings?: MasterPlatformSettings;
+  error?: string;
+} | null> {
+  return callHybridSyncEndpoint(
+    'PUT',
+    { action: 'UPDATE_MASTER_SETTINGS', settings, masterEmail },
+    false
+  );
+}
+
 export async function apiCastVote(
   voterId: string,
-  candidateId: string
-): Promise<{ ok: boolean; db?: DatabaseState; receipt?: VoteReceipt; error?: string } | null> {
-  return postJson('/api/vote', { voterId, candidateId });
+  candidateId: string,
+  schoolId: string = loadActiveSchoolId()
+): Promise<{
+  ok: boolean;
+  syncTimestamp?: string;
+  db?: DatabaseState;
+  receipt?: VoteReceipt;
+  error?: string;
+} | null> {
+  return callHybridSyncEndpoint(
+    'POST',
+    { action: 'CAST_VOTE', schoolId, voterId, candidateId },
+    true,
+    schoolId
+  );
 }
 
 export async function apiUpdateVoters(
@@ -445,9 +870,23 @@ export async function apiUpdateVoters(
   actorName: string,
   actorRole: AdminRole | 'SYSTEM',
   action: string,
-  detail: string
-): Promise<{ ok: boolean; db?: DatabaseState } | null> {
-  return postJson('/api/admin/voters', { voters, actorName, actorRole, action, detail });
+  detail: string,
+  schoolId: string = loadActiveSchoolId()
+): Promise<{ ok: boolean; syncTimestamp?: string; db?: DatabaseState } | null> {
+  return callHybridSyncEndpoint(
+    'POST',
+    {
+      action: 'UPDATE_VOTERS',
+      schoolId,
+      voters,
+      actorName,
+      actorRole,
+      logAction: action,
+      detail,
+    },
+    true,
+    schoolId
+  );
 }
 
 export async function apiEditVoter(
@@ -460,17 +899,21 @@ export async function apiEditVoter(
     votedCandidateId?: string;
   },
   actorName: string,
-  actorRole: AdminRole
-): Promise<{ ok: boolean; db?: DatabaseState; error?: string } | null> {
-  return postJson(
-    '/api/admin/voter-edit',
+  actorRole: AdminRole,
+  schoolId: string = loadActiveSchoolId()
+): Promise<{ ok: boolean; syncTimestamp?: string; db?: DatabaseState; error?: string } | null> {
+  return callHybridSyncEndpoint(
+    'PUT',
     {
+      action: 'EDIT_VOTER',
+      schoolId,
       voterId,
       ...payload,
       actorName,
       actorRole,
     },
-    false
+    false,
+    schoolId
   );
 }
 
@@ -479,9 +922,23 @@ export async function apiUpdateCandidates(
   actorName: string,
   actorRole: AdminRole | 'SYSTEM',
   action: string,
-  detail: string
-): Promise<{ ok: boolean; db?: DatabaseState } | null> {
-  return postJson('/api/admin/candidates', { candidates, actorName, actorRole, action, detail });
+  detail: string,
+  schoolId: string = loadActiveSchoolId()
+): Promise<{ ok: boolean; syncTimestamp?: string; db?: DatabaseState } | null> {
+  return callHybridSyncEndpoint(
+    'POST',
+    {
+      action: 'UPDATE_CANDIDATES',
+      schoolId,
+      candidates,
+      actorName,
+      actorRole,
+      logAction: action,
+      detail,
+    },
+    true,
+    schoolId
+  );
 }
 
 export async function apiUpdateAdmins(
@@ -489,9 +946,23 @@ export async function apiUpdateAdmins(
   actorName: string,
   actorRole: AdminRole | 'SYSTEM',
   action: string,
-  detail: string
-): Promise<{ ok: boolean; db?: DatabaseState } | null> {
-  return postJson('/api/admin/admins', { admins, actorName, actorRole, action, detail });
+  detail: string,
+  schoolId: string = loadActiveSchoolId()
+): Promise<{ ok: boolean; syncTimestamp?: string; db?: DatabaseState } | null> {
+  return callHybridSyncEndpoint(
+    'POST',
+    {
+      action: 'UPDATE_ADMINS',
+      schoolId,
+      admins,
+      actorName,
+      actorRole,
+      logAction: action,
+      detail,
+    },
+    true,
+    schoolId
+  );
 }
 
 export async function apiUpdateSettings(
@@ -499,55 +970,111 @@ export async function apiUpdateSettings(
   actorName: string,
   actorRole: AdminRole | 'SYSTEM',
   action: string,
-  detail: string
-): Promise<{ ok: boolean; db?: DatabaseState } | null> {
-  return postJson('/api/admin/settings', { settings, actorName, actorRole, action, detail });
+  detail: string,
+  schoolId: string = loadActiveSchoolId()
+): Promise<{ ok: boolean; syncTimestamp?: string; db?: DatabaseState } | null> {
+  return callHybridSyncEndpoint(
+    'PUT',
+    {
+      action: 'UPDATE_SETTINGS',
+      schoolId,
+      settings,
+      actorName,
+      actorRole,
+      logAction: action,
+      detail,
+    },
+    true,
+    schoolId
+  );
 }
 
 export async function apiRestoreDatabase(
   dbState: DatabaseState,
-  preserveTimestamp = false
-): Promise<{ ok: boolean; db?: DatabaseState } | null> {
-  return postJson(
-    '/api/admin/restore',
-    { db: dbState, preserveTimestamp },
-    !preserveTimestamp
+  preserveTimestamp = false,
+  schoolId: string = dbState.schoolId || loadActiveSchoolId()
+): Promise<{ ok: boolean; syncTimestamp?: string; db?: DatabaseState } | null> {
+  return callHybridSyncEndpoint(
+    'POST',
+    {
+      action: 'RESTORE_DATABASE',
+      schoolId,
+      db: { ...dbState, schoolId },
+      preserveTimestamp,
+    },
+    !preserveTimestamp,
+    schoolId
   );
 }
 
 export async function apiLogAdminLogin(
   actorName: string,
   actorRole: AdminRole,
-  detail: string
-): Promise<{ ok: boolean; db?: DatabaseState } | null> {
-  return postJson('/api/admin/login-log', { actorName, actorRole, detail }, false);
+  detail: string,
+  schoolId: string = loadActiveSchoolId()
+): Promise<{ ok: boolean; syncTimestamp?: string; db?: DatabaseState } | null> {
+  return callHybridSyncEndpoint(
+    'POST',
+    { action: 'LOG_ADMIN_LOGIN', schoolId, actorName, actorRole, detail },
+    false,
+    schoolId
+  );
 }
 
 export async function apiAdminQrLogin(
-  qrPayload: string
-): Promise<{ ok: boolean; admin?: AdminUser; error?: string } | null> {
-  return postJson('/api/admin/qr-login', { qrPayload }, false);
+  qrPayload: string,
+  schoolId?: string
+): Promise<{
+  ok: boolean;
+  syncTimestamp?: string;
+  schoolId?: string;
+  school?: SchoolAccount;
+  admin?: AdminUser;
+  db?: DatabaseState;
+  error?: string;
+} | null> {
+  return callHybridSyncEndpoint(
+    'POST',
+    { action: 'ADMIN_QR_LOGIN', schoolId, qrPayload },
+    true,
+    schoolId
+  );
 }
 
 export async function apiResetElection(
-  actor: AdminUser
-): Promise<{ ok: boolean; db?: DatabaseState } | null> {
-  return postJson('/api/admin/reset', { actor });
+  actor: AdminUser,
+  schoolId: string = loadActiveSchoolId()
+): Promise<{ ok: boolean; syncTimestamp?: string; db?: DatabaseState } | null> {
+  return callHybridSyncEndpoint(
+    'POST',
+    { action: 'RESET_ELECTION', schoolId, actor },
+    true,
+    schoolId
+  );
 }
 
 export async function apiToggleSecretMode(
   hideLiveResults: boolean,
   actorName: string,
-  actorRole: AdminRole | 'SYSTEM'
-): Promise<{ ok: boolean; db?: DatabaseState } | null> {
-  return postJson('/api/monitor/secret-mode', { hideLiveResults, actorName, actorRole });
+  actorRole: AdminRole | 'SYSTEM',
+  schoolId: string = loadActiveSchoolId()
+): Promise<{ ok: boolean; syncTimestamp?: string; db?: DatabaseState } | null> {
+  return callHybridSyncEndpoint(
+    'PUT',
+    { action: 'TOGGLE_SECRET_MODE', schoolId, hideLiveResults, actorName, actorRole },
+    true,
+    schoolId
+  );
 }
 
 export async function apiRequestForgotPassword(
   username: string,
-  whatsappNumber: string
+  whatsappNumber: string,
+  schoolId?: string
 ): Promise<{
   ok: boolean;
+  syncTimestamp?: string;
+  schoolId?: string;
   error?: string;
   db?: DatabaseState;
   maskedWhatsapp?: string;
@@ -556,13 +1083,164 @@ export async function apiRequestForgotPassword(
   adminFullName?: string;
   role?: AdminRole;
 } | null> {
-  return postJson('/api/admin/forgot-password/request', { username, whatsappNumber });
+  return callHybridSyncEndpoint(
+    'POST',
+    { action: 'FORGOT_PASSWORD_REQUEST', schoolId, username, whatsappNumber },
+    true,
+    schoolId
+  );
 }
 
 export async function apiResetForgotPassword(
   username: string,
   otp: string,
-  newPassword: string
-): Promise<{ ok: boolean; error?: string; db?: DatabaseState } | null> {
-  return postJson('/api/admin/forgot-password/reset', { username, otp, newPassword });
+  newPassword: string,
+  schoolId?: string
+): Promise<{
+  ok: boolean;
+  syncTimestamp?: string;
+  schoolId?: string;
+  error?: string;
+  db?: DatabaseState;
+} | null> {
+  return callHybridSyncEndpoint(
+    'POST',
+    { action: 'FORGOT_PASSWORD_RESET', schoolId, username, otp, newPassword },
+    true,
+    schoolId
+  );
+}
+
+export async function apiClaimProDemo(
+  schoolId: string = loadActiveSchoolId()
+): Promise<{ ok: boolean; syncTimestamp?: string; school?: SchoolAccount; error?: string } | null> {
+  return callHybridSyncEndpoint('POST', { action: 'CLAIM_PRO_DEMO', schoolId }, false, schoolId);
+}
+
+export async function apiDismissProDemo(
+  schoolId: string = loadActiveSchoolId()
+): Promise<{ ok: boolean; syncTimestamp?: string; school?: SchoolAccount; error?: string } | null> {
+  return callHybridSyncEndpoint('POST', { action: 'DISMISS_PRO_DEMO', schoolId }, false, schoolId);
+}
+
+export async function apiExpireProToReguler(
+  schoolId: string = loadActiveSchoolId()
+): Promise<{
+  ok: boolean;
+  syncTimestamp?: string;
+  school?: SchoolAccount;
+  db?: DatabaseState;
+  error?: string;
+} | null> {
+  return callHybridSyncEndpoint(
+    'POST',
+    { action: 'EXPIRE_PRO_TO_REGULER', schoolId },
+    true,
+    schoolId
+  );
+}
+
+export async function apiSubmitProRequest(
+  schoolId: string,
+  request: Partial<ProUpgradeRequest>
+): Promise<{ ok: boolean; syncTimestamp?: string; request?: ProUpgradeRequest; error?: string } | null> {
+  return callHybridSyncEndpoint(
+    'POST',
+    { action: 'SUBMIT_PRO_REQUEST', schoolId, request },
+    false,
+    schoolId
+  );
+}
+
+export async function apiReviewProRequest(params: {
+  requestId: string;
+  decision: 'approved' | 'rejected';
+  masterEmail: string;
+  rejectionReason?: string;
+}): Promise<{
+  ok: boolean;
+  syncTimestamp?: string;
+  request?: ProUpgradeRequest;
+  school?: SchoolAccount;
+  error?: string;
+} | null> {
+  return callHybridSyncEndpoint('PUT', { action: 'REVIEW_PRO_REQUEST', ...params }, false);
+}
+
+export async function apiMarkProNotificationsRead(
+  schoolId: string = loadActiveSchoolId()
+): Promise<{ ok: boolean; syncTimestamp?: string } | null> {
+  return callHybridSyncEndpoint(
+    'PUT',
+    { action: 'MARK_PRO_NOTIFICATIONS_READ', schoolId },
+    false,
+    schoolId
+  );
+}
+
+export async function apiUpsertProConfig(params: {
+  masterEmail: string;
+  proPackages?: ProPackage[];
+  proPaymentMethods?: ProPaymentMethod[];
+}): Promise<{
+  ok: boolean;
+  syncTimestamp?: string;
+  proPackages?: ProPackage[];
+  proPaymentMethods?: ProPaymentMethod[];
+  error?: string;
+} | null> {
+  return callHybridSyncEndpoint('PUT', { action: 'UPSERT_PRO_CONFIG', ...params }, false);
+}
+
+export async function apiSetSchoolPlan(params: {
+  schoolId: string;
+  planTier: SchoolPlanTier;
+  masterEmail: string;
+  packageId?: string;
+  packageName?: string;
+  durationDays?: number;
+}): Promise<{
+  ok: boolean;
+  syncTimestamp?: string;
+  school?: SchoolAccount;
+  error?: string;
+} | null> {
+  return callHybridSyncEndpoint(
+    'PUT',
+    { action: 'SET_SCHOOL_PLAN', ...params },
+    false,
+    params.schoolId
+  );
+}
+
+export async function apiSendChatMessage(params: {
+  schoolId: string;
+  schoolName?: string;
+  senderRole: ChatSenderRole;
+  senderName: string;
+  message: string;
+}): Promise<{
+  ok: boolean;
+  syncTimestamp?: string;
+  message?: SupportChatMessage;
+  error?: string;
+} | null> {
+  return callHybridSyncEndpoint(
+    'POST',
+    { action: 'SEND_CHAT_MESSAGE', ...params },
+    false,
+    params.schoolId
+  );
+}
+
+export async function apiMarkChatRead(params: {
+  schoolId: string;
+  readerRole: ChatSenderRole;
+}): Promise<{ ok: boolean; syncTimestamp?: string } | null> {
+  return callHybridSyncEndpoint(
+    'PUT',
+    { action: 'MARK_CHAT_READ', ...params },
+    false,
+    params.schoolId
+  );
 }

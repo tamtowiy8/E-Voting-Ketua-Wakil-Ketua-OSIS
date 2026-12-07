@@ -5,6 +5,7 @@ export const OFFLINE_QUEUE_CHANGE_EVENT = 'osis-evoting-offline-queue-change';
 
 export interface PendingOfflineVote {
   id: string;
+  schoolId?: string;
   voterId: string;
   voterSnapshot: Voter;
   candidateId: string;
@@ -16,6 +17,13 @@ export interface PendingOfflineVote {
   createdAt: number;
   lastAttemptAt?: number;
   lastError?: string;
+}
+
+export function filterOfflineVotesBySchool(
+  queue: PendingOfflineVote[],
+  schoolId = 'osis_main'
+): PendingOfflineVote[] {
+  return queue.filter((item) => (item.schoolId || 'osis_main') === schoolId);
 }
 
 export function isOfflineOrNetworkFailure(error: unknown, isNavigatorOnline?: boolean): boolean {
@@ -72,6 +80,7 @@ export function normalizePendingOfflineVote(raw: unknown): PendingOfflineVote | 
   }
   return {
     id: item.id,
+    schoolId: typeof item.schoolId === 'string' && item.schoolId ? item.schoolId : 'osis_main',
     voterId: item.voterId,
     voterSnapshot: item.voterSnapshot,
     candidateId: item.candidateId,
@@ -90,23 +99,26 @@ export function enqueuePendingOfflineVote(
   queue: PendingOfflineVote[],
   entry: PendingOfflineVote
 ): PendingOfflineVote[] {
+  const entrySchoolId = entry.schoolId || 'osis_main';
   const normalizedNis = entry.voterSnapshot.nis.trim().toLowerCase();
   const existsIdx = queue.findIndex(
     (item) =>
-      item.voterId === entry.voterId ||
-      (normalizedNis && item.voterSnapshot.nis.trim().toLowerCase() === normalizedNis)
+      (item.schoolId || 'osis_main') === entrySchoolId &&
+      (item.voterId === entry.voterId ||
+        (normalizedNis && item.voterSnapshot.nis.trim().toLowerCase() === normalizedNis))
   );
   if (existsIdx >= 0) {
     const existing = queue[existsIdx];
     const merged: PendingOfflineVote = {
       ...existing,
+      schoolId: entrySchoolId,
       syncedServer: existing.syncedServer && entry.syncedServer,
       syncedFirestore: existing.syncedFirestore && entry.syncedFirestore,
       lastError: entry.lastError ?? existing.lastError,
     };
     return queue.map((item, idx) => (idx === existsIdx ? merged : item));
   }
-  return [...queue, entry];
+  return [...queue, { ...entry, schoolId: entrySchoolId }];
 }
 
 export function isOfflineVoteCompleted(

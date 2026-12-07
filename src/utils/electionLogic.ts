@@ -846,7 +846,7 @@ export function resetElectionData(
     actor.fullName,
     actor.role,
     'RESET_ELECTION',
-    'Mereset seluruh perolehan suara paslon dan status memilih DPT menjadi nol.',
+    `Mereset seluruh perolehan suara paslon dan status memilih DPT untuk ${state.settings.schoolName} menjadi nol.`,
     nowIso
   );
 
@@ -862,37 +862,53 @@ export function resetElectionData(
 export type AdminPanelTab =
   | 'overview'
   | 'dpt'
-  | 'sheets'
-  | 'gas'
   | 'candidates'
   | 'staff'
   | 'settings'
+  | 'school_pro'
+  | 'school_chat'
+  | 'master_dashboard'
+  | 'master_schools'
+  | 'master_pro'
+  | 'master_complaints'
+  | 'master_settings'
+  | 'sheets'
+  | 'gas'
   | 'audit';
 
 const ADMIN_ALLOWED_TABS: AdminPanelTab[] = ['overview', 'dpt'];
-const SUPERADMIN_ALLOWED_TABS: AdminPanelTab[] = [
+const SCHOOL_ADMIN_ALLOWED_TABS: AdminPanelTab[] = [
   'overview',
   'dpt',
   'candidates',
   'staff',
   'settings',
+  'school_pro',
+  'school_chat',
+];
+const MASTER_ADMIN_ALLOWED_TABS: AdminPanelTab[] = [
+  'master_dashboard',
+  'master_schools',
+  'master_pro',
+  'master_complaints',
+  'master_settings',
   'sheets',
   'gas',
   'audit',
 ];
 
 export function getAllowedAdminTabs(role: AdminRole): AdminPanelTab[] {
-  return role === 'SUPERADMIN' ? [...SUPERADMIN_ALLOWED_TABS] : [...ADMIN_ALLOWED_TABS];
+  if (role === 'MASTER_ADMIN') return [...MASTER_ADMIN_ALLOWED_TABS];
+  if (role === 'SUPERADMIN') return [...SCHOOL_ADMIN_ALLOWED_TABS];
+  return [...ADMIN_ALLOWED_TABS];
 }
 
 export function canAccessAdminTab(role: AdminRole, tab: AdminPanelTab): boolean {
-  return role === 'SUPERADMIN'
-    ? SUPERADMIN_ALLOWED_TABS.includes(tab)
-    : ADMIN_ALLOWED_TABS.includes(tab);
+  return getAllowedAdminTabs(role).includes(tab);
 }
 
 export function canEditVotedCandidate(role: AdminRole): boolean {
-  return role === 'SUPERADMIN';
+  return role === 'SUPERADMIN' || role === 'MASTER_ADMIN';
 }
 
 export interface VoterEditPayload {

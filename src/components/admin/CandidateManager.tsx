@@ -1,11 +1,14 @@
 import { useRef, useState } from 'react';
-import { Edit3, ImagePlus, Loader2, Plus, Trash2, X } from 'lucide-react';
+import { Edit3, ImagePlus, Loader2, Lock, Plus, Trash2, X } from 'lucide-react';
 import type { Candidate } from '../../types/evoting';
 import { generateId } from '../../utils/electionLogic';
+import { canAddCandidate, type SchoolEntitlements } from '../../utils/subscriptionLogic';
 import { CandidateImage } from '../CandidateImage';
 
 interface CandidateManagerProps {
   candidates: Candidate[];
+  entitlements?: SchoolEntitlements;
+  onRequestProUpgrade?: (featureName: string, description: string) => void;
   onSaveCandidates: (nextCandidates: Candidate[], action: string, detail: string) => void;
   onNotify: (type: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
@@ -61,6 +64,8 @@ const DEFAULT_CANDIDATE_COLORS = ['#059669', '#D97706', '#1E3A5F', '#0284C7', '#
 
 export function CandidateManager({
   candidates,
+  entitlements,
+  onRequestProUpgrade,
   onSaveCandidates,
   onNotify,
 }: CandidateManagerProps) {
@@ -83,8 +88,23 @@ export function CandidateManager({
   const photoInputRef = useRef<HTMLInputElement | null>(null);
 
   const sorted = [...candidates].sort((a, b) => a.nomorUrut - b.nomorUrut);
+  const isProTier = entitlements ? entitlements.isPro : true;
+  const candidateLimitCheck = entitlements
+    ? canAddCandidate(candidates.length, entitlements)
+    : { ok: true };
 
   const openAdd = () => {
+    if (!candidateLimitCheck.ok) {
+      const msg =
+        candidateLimitCheck.reason ||
+        'Mode Reguler membatasi maksimal 2 Pasangan Calon. Upgrade ke Mode Pro untuk menambah paslon.';
+      if (onRequestProUpgrade) {
+        onRequestProUpgrade('Kandidat Paslon Tanpa Batas', msg);
+      } else {
+        onNotify('info', 'Batas Paslon Mode Reguler', msg);
+      }
+      return;
+    }
     const nextNum = sorted.length > 0 ? Math.max(...sorted.map((c) => c.nomorUrut)) + 1 : 1;
     setEditing(null);
     setNomorUrut(String(nextNum));
@@ -236,16 +256,27 @@ export function CandidateManager({
             Manajemen Pasangan Calon (Kandidat OSIS)
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Khusus SuperAdmin: Tambah, ubah profil, foto, visi, serta misi Paslon.
+            {!isProTier && entitlements
+              ? `Mode Reguler: ${candidates.length}/${entitlements.maxCandidates} Pasangan Calon terpakai.`
+              : 'Khusus Admin Sekolah: Tambah, ubah profil, foto, visi, serta misi Paslon.'}
           </p>
         </div>
         <button
           type="button"
+          data-testid="add-candidate-btn"
           onClick={openAdd}
-          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[var(--app-primary)] hover:bg-[var(--app-secondary)] text-white text-sm font-bold cursor-pointer whitespace-nowrap"
+          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold cursor-pointer whitespace-nowrap transition-colors ${
+            candidateLimitCheck.ok
+              ? 'bg-[var(--app-primary)] hover:bg-[var(--app-secondary)] text-white'
+              : 'border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-950'
+          }`}
         >
-          <Plus className="w-4 h-4" aria-hidden="true" />
-          <span>Tambah Paslon</span>
+          {candidateLimitCheck.ok ? (
+            <Plus className="w-4 h-4" aria-hidden="true" />
+          ) : (
+            <Lock className="w-4 h-4 text-amber-700" aria-hidden="true" />
+          )}
+          <span>{candidateLimitCheck.ok ? 'Tambah Paslon' : 'Tambah Paslon (Mode Pro)'}</span>
         </button>
       </div>
 

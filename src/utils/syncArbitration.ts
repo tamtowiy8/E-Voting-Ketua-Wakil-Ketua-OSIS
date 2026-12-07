@@ -164,12 +164,12 @@ export function resolveEffectiveSummaryOverride(
 
 export function buildOptimisticCloudSummary(
   db: DatabaseState,
-  ownerId = 'local_owner'
+  ownerId = 'osis_shared_workspace'
 ): OptimisticCloudSummary {
   const counters = buildSummaryCounters(db.voters, db.candidates);
   const theme = db.settings.theme || DEFAULT_THEME;
   return {
-    id: `osis_${ownerId}`,
+    id: db.schoolId || 'osis_main',
     ownerId,
     schoolName: db.settings.schoolName,
     academicYear: db.settings.academicYear,

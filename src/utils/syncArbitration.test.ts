@@ -300,3 +300,10 @@ test('resolveEffectiveSummaryOverride reconciles totalVoted when cloudSummary.to
   assert.equal(merged.voters.filter((v) => v.hasVoted).length, 3);
 });
 
+test('buildOptimisticCloudSummary defaults to canonical shared workspace osis_main without requiring user UID', () => {
+  const summary = buildOptimisticCloudSummary(SEED_DATABASE);
+  assert.equal(summary.id, 'osis_main');
+  assert.equal(summary.ownerId, 'osis_shared_workspace');
+  assert.equal(summary.totalDpt, SEED_DATABASE.voters.length);
+  assert.equal(summary.isLocalOptimistic, true);
+});

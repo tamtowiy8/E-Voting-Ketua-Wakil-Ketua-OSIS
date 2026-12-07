@@ -1,7 +1,7 @@
 @import "tailwindcss";
 
 @theme {
-  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: var(--app-font, "Plus Jakarta Sans"), ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
@@ -11,15 +11,17 @@
   --app-accent: #D97706;
   --app-bg: #F8FAFC;
   --app-surface: #FFFFFF;
+  --app-font: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
 }
 
 @layer base {
   html {
-    font-family: var(--font-sans);
+    font-family: var(--app-font);
     background-color: var(--app-bg);
   }
 
   body {
+    font-family: var(--app-font);
     background-color: var(--app-bg);
   }
 
@@ -37,6 +39,69 @@
 
 .animate-live-ping {
   animation: live-ping 1.5s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+@keyframes aurora-drift {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(3%, -3%, 0) scale(1.06);
+  }
+}
+
+@keyframes aurora-drift-alt {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(-4%, 3%, 0) scale(1.08);
+  }
+}
+
+@keyframes grid-glide {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-40px, -40px, 0);
+  }
+}
+
+@keyframes particle-float {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+    opacity: 0.25;
+  }
+  50% {
+    transform: translate3d(12px, -22px, 0);
+    opacity: 0.6;
+  }
+}
+
+.app-bg-aurora-a {
+  animation: aurora-drift 16s ease-in-out infinite;
+}
+
+.app-bg-aurora-b {
+  animation: aurora-drift-alt 20s ease-in-out infinite;
+}
+
+.app-bg-grid {
+  animation: grid-glide 24s linear infinite;
+}
+
+.app-bg-particle {
+  animation: particle-float 11s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-bg-aurora-a,
+  .app-bg-aurora-b,
+  .app-bg-grid,
+  .app-bg-particle {
+    animation: none !important;
+  }
 }
 
 html[data-projector="true"],
