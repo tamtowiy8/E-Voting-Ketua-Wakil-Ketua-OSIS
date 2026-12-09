@@ -3,7 +3,7 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Global Safety Net (Default Deny — all primary data is stored in Cloud SQL PostgreSQL)
+    // Global Safety Net (Default Deny — all primary data uses Cloud SQL PostgreSQL when configured)
     match /{document=**} {
       allow read, write: if false;
     }
@@ -17,6 +17,12 @@ service cloud.firestore {
       return request.resource.data;
     }
 
+    function isValidListOfMaps(arr, maxLen) {
+      return arr is list
+        && arr.size() <= maxLen
+        && (arr.size() == 0 || arr[0] is map);
+    }
+
     function isValidSyncSignal(data) {
       return data.keys().hasAll(['last_updated', 'updated_by'])
         && data.keys().hasOnly(['last_updated', 'updated_by'])
@@ -27,13 +33,101 @@ service cloud.firestore {
         && data.updated_by.size() <= 128;
     }
 
-    // --- Hybrid Real-Time Update Signal ONLY (/sync_signals/global) ---
+    function isValidCloudRelayPlatform(data) {
+      return data.keys().hasAll([
+          'masterSettings',
+          'schools',
+          'proPackages',
+          'proPaymentMethods',
+          'proRequests',
+          'supportMessages',
+          'updated_by',
+          'updated_at'
+        ])
+        && data.keys().hasOnly([
+          'masterSettings',
+          'schools',
+          'proPackages',
+          'proPaymentMethods',
+          'proRequests',
+          'supportMessages',
+          'updated_by',
+          'updated_at'
+        ])
+        && data.masterSettings is map
+        && isValidListOfMaps(data.schools, 500)
+        && isValidListOfMaps(data.proPackages, 100)
+        && isValidListOfMaps(data.proPaymentMethods, 100)
+        && isValidListOfMaps(data.proRequests, 300)
+        && isValidListOfMaps(data.supportMessages, 500)
+        && data.updated_by is string
+        && data.updated_by.size() >= 1
+        && data.updated_by.size() <= 128
+        && data.updated_at is timestamp
+        && data.updated_at == request.time;
+    }
+
+    function isValidCloudRelayWorkspace(data, schoolId) {
+      return data.keys().hasAll([
+          'schoolId',
+          'settings',
+          'admins',
+          'candidates',
+          'voters',
+          'auditLogs',
+          'updated_by',
+          'updated_at'
+        ])
+        && data.keys().hasOnly([
+          'schoolId',
+          'settings',
+          'admins',
+          'candidates',
+          'voters',
+          'auditLogs',
+          'updated_by',
+          'updated_at'
+        ])
+        && isValidId(data.schoolId)
+        && data.schoolId == schoolId
+        && data.settings is map
+        && isValidListOfMaps(data.admins, 200)
+        && isValidListOfMaps(data.candidates, 50)
+        && isValidListOfMaps(data.voters, 5000)
+        && isValidListOfMaps(data.auditLogs, 200)
+        && data.updated_by is string
+        && data.updated_by.size() >= 1
+        && data.updated_by.size() <= 128
+        && data.updated_at is timestamp
+        && data.updated_at == request.time;
+    }
+
+    // --- Hybrid Real-Time Update Signal (/sync_signals/global) ---
     match /sync_signals/{signalId} {
       allow get: if isValidId(signalId) && signalId == 'global';
       allow list: if false;
       allow create, update: if isValidId(signalId)
         && signalId == 'global'
         && isValidSyncSignal(incoming());
+      allow delete: if false;
+    }
+
+    // --- Automatic Multi-Device Cloud Relay when Cloud SQL is unconfigured (/cloud_relay/platform) ---
+    match /cloud_relay/{docId} {
+      allow get: if isValidId(docId) && docId == 'platform';
+      allow list: if false;
+      allow create, update: if isValidId(docId)
+        && docId == 'platform'
+        && isValidCloudRelayPlatform(incoming());
+      allow delete: if false;
+    }
+
+    // --- Per-School Multi-Device Cloud Relay Workspaces (/cloud_relay_workspaces/{schoolId}) ---
+    match /cloud_relay_workspaces/{schoolId} {
+      allow get: if isValidId(schoolId);
+      allow list: if false;
+      allow create, update: if isValidId(schoolId)
+        && isValidCloudRelayWorkspace(incoming(), schoolId);
       allow delete: if false;
     }
   }

@@ -11,11 +11,71 @@ import type {
   SupportChatMessage,
   Voter,
 } from '../types/evoting.ts';
+import { ensureAdminQrTokens } from './electionLogic.ts';
 import {
+  createPasswordHash,
   filterPanitiaForSchoolAdmin,
   mergeSchoolRegistries,
 } from './schoolRegistry.ts';
 import { resolveTheme } from './theme.ts';
+
+export function computeOverlapSinceTimestamp(
+  sinceIso: string | null | undefined,
+  overlapMs = 2000
+): string | undefined {
+  if (!sinceIso || typeof sinceIso !== 'string') return undefined;
+  const trimmed = sinceIso.trim();
+  if (!trimmed) return undefined;
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs) || parsedMs <= 0) {
+    return trimmed;
+  }
+  const safeMs = Math.max(0, parsedMs - Math.max(0, overlapMs));
+  return new Date(safeMs).toISOString();
+}
+
+export function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (value && typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      return value;
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefinedDeep(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
+
+export function sanitizeAdminsForRelay(admins: AdminUser[]): AdminUser[] {
+  const filtered = filterPanitiaForSchoolAdmin(Array.isArray(admins) ? admins : []);
+  const { admins: withQr } = ensureAdminQrTokens(filtered);
+  return withQr.map((admin) => {
+    const pwd = typeof admin.password === 'string' ? admin.password : '';
+    const safePassword =
+      !pwd || pwd.startsWith('sha256$') ? pwd : createPasswordHash(pwd);
+    return stripUndefinedDeep({
+      ...admin,
+      password: safePassword,
+    });
+  });
+}
+
+export function sanitizeSchoolsForRelay(schools: SchoolAccount[]): SchoolAccount[] {
+  return (Array.isArray(schools) ? schools : []).map((school) => {
+    const { adminPasswordHash: _omitted, ...rest } = school;
+    return stripUndefinedDeep(rest);
+  });
+}
 
 export function isHybridServerFallback(payload: unknown, httpStatus?: number): boolean {
   if (httpStatus === 503) {

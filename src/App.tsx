@@ -15,9 +15,17 @@ import { FirebaseProvider, useFirebaseAuth } from './context/FirebaseContext';
 import { SEED_TIMESTAMP } from './data/seedData';
 import {
   CLIENT_DEVICE_SESSION_ID,
+  ensureCloudRelayPlatformInitialized,
+  ensureCloudRelayWorkspaceInitialized,
+  mutateCloudRelayPlatform,
+  mutateCloudRelayWorkspace,
   publishHybridSyncSignal,
   SHARED_WORKSPACE_OWNER_ID,
+  subscribeCloudRelayPlatform,
+  subscribeCloudRelayWorkspace,
   subscribeHybridSyncSignal,
+  type CloudRelayPlatformData,
+  type CloudRelayWorkspaceData,
 } from './services/firebaseClient';
 import type {
   AdminUser,
@@ -188,6 +196,7 @@ import {
 } from './utils/voiceNarrator';
 
 type ActiveView = 'LOGIN' | 'ADMIN_LOGIN' | 'VOTER' | 'ADMIN' | 'MONITOR';
+type BackendSyncMode = 'checking' | 'cloud_sql' | 'firestore_relay';
 
 interface TransitionOverlayState {
   label: string;
@@ -301,6 +310,13 @@ function AppContent() {
   const pendingOfflineVotesRef = useRef(pendingOfflineVotes);
   pendingOfflineVotesRef.current = pendingOfflineVotes;
   const flushingQueueRef = useRef<boolean>(false);
+  const [backendMode, setBackendMode] = useState<BackendSyncMode>(() =>
+    hasExpressBackend() ? 'cloud_sql' : 'checking'
+  );
+  const backendModeRef = useRef<BackendSyncMode>(backendMode);
+  backendModeRef.current = backendMode;
+  const ensuringRelayWorkspaceRef = useRef<string | null>(null);
+  const pendingRemotePullRef = useRef<boolean>(false);
   const lastHybridSyncTimeRef = useRef<string | null>(null);
   const lastPulledSignalMsRef = useRef<number>(0);
   const syncInFlightRef = useRef<boolean>(false);
@@ -543,11 +559,159 @@ function AppContent() {
     [setCloudSummary, setLastCloudSyncAt, setSyncError, setSyncStatus]
   );
 
-  const emitHybridSignalAfterMutation = useCallback(
-    async (syncTimestamp?: string) => {
-      if (syncTimestamp) {
-        lastHybridSyncTimeRef.current = syncTimestamp;
+  const getPlatformFallbackSnapshot = useCallback(
+    (): Omit<CloudRelayPlatformData, 'updatedBy' | 'updatedAtMs'> => ({
+      masterSettings: loadMasterPlatformSettings(),
+      schools: loadSchoolsRegistry(),
+      proPackages: loadProPackagesCache(),
+      proPaymentMethods: loadProPaymentMethodsCache(),
+      proRequests: loadProRequestsCache(),
+      supportMessages: loadSupportMessagesCache(),
+    }),
+    []
+  );
+
+  const applyRelayPlatformData = useCallback(
+    (remote: CloudRelayPlatformData) => {
+      if (remote.masterSettings) {
+        const currentLocal = loadMasterPlatformSettings();
+        const localTs = Date.parse(currentLocal.updatedAt || '') || 0;
+        const remoteTs = Date.parse(remote.masterSettings.updatedAt || '') || 0;
+        if (
+          remoteTs >= localTs ||
+          localTs === 0 ||
+          (remote.updatedBy && remote.updatedBy !== CLIENT_DEVICE_SESSION_ID)
+        ) {
+          setMasterSettings(saveMasterPlatformSettings(remote.masterSettings));
+        }
       }
+
+      if (Array.isArray(remote.schools)) {
+        const syncedSchools = saveSchoolsRegistry(remote.schools);
+        setSchools(syncedSchools);
+
+        if (
+          syncedSchools.length > 0 &&
+          !syncedSchools.some((s) => s.id === activeSchoolIdRef.current) &&
+          (!activeAdminRoleRef.current || activeAdminRoleRef.current === 'MASTER_ADMIN')
+        ) {
+          const fallback =
+            syncedSchools.find((s) => s.status === 'verified') || syncedSchools[0];
+          if (fallback && fallback.id !== activeSchoolIdRef.current) {
+            const cleanFallback = saveActiveSchoolId(fallback.id);
+            lastHybridSyncTimeRef.current = null;
+            setActiveVoterId(null);
+            setActiveVoterSnapshot(null);
+            setCloudSummary(null);
+            setDb(loadDatabase(cleanFallback));
+            setActiveSchoolId(cleanFallback);
+          }
+        }
+      }
+
+      if (Array.isArray(remote.proPackages) && remote.proPackages.length > 0) {
+        setProPackages(saveProPackagesCache(remote.proPackages));
+      }
+      if (Array.isArray(remote.proPaymentMethods) && remote.proPaymentMethods.length > 0) {
+        setProPaymentMethods(saveProPaymentMethodsCache(remote.proPaymentMethods));
+      }
+      if (Array.isArray(remote.proRequests)) {
+        setProRequests(saveProRequestsCache(remote.proRequests));
+      }
+      if (Array.isArray(remote.supportMessages)) {
+        setSupportMessages(saveSupportMessagesCache(remote.supportMessages));
+      }
+
+      setLastCloudSyncAt(Date.now());
+      setSyncStatus('synced');
+      setSyncError(null);
+    },
+    [setCloudSummary, setLastCloudSyncAt, setSyncError, setSyncStatus]
+  );
+
+  const applyRelayWorkspaceData = useCallback(
+    (remoteWs: CloudRelayWorkspaceData, requestedSchoolId: string) => {
+      const schoolQueue = filterOfflineVotesBySchool(
+        loadPendingOfflineVotes(),
+        requestedSchoolId
+      );
+      const remoteDb: DatabaseState = {
+        schoolId: requestedSchoolId,
+        settings: remoteWs.settings,
+        admins: remoteWs.admins,
+        candidates: remoteWs.candidates,
+        voters: remoteWs.voters,
+        auditLogs: remoteWs.auditLogs,
+        lastUpdated: remoteWs.updatedAtMs || Date.now(),
+      };
+      const normalized = reconcilePendingVotesIntoDb(
+        normalizeDatabase(remoteDb, requestedSchoolId),
+        schoolQueue
+      );
+      const saved = saveDatabase(normalized, true, requestedSchoolId);
+      if (requestedSchoolId === activeSchoolIdRef.current) {
+        setDb(saved);
+        setCloudSummary(buildOptimisticCloudSummary(saved, SHARED_WORKSPACE_OWNER_ID));
+      }
+      setLastCloudSyncAt(Date.now());
+      setSyncStatus('synced');
+      setSyncError(null);
+    },
+    [setCloudSummary, setLastCloudSyncAt, setSyncError, setSyncStatus]
+  );
+
+  const commitRelayPlatformUpdate = useCallback(
+    async (
+      updater: (
+        current: Omit<CloudRelayPlatformData, 'updatedBy' | 'updatedAtMs'>
+      ) => Omit<CloudRelayPlatformData, 'updatedBy' | 'updatedAtMs'> | null
+    ): Promise<CloudRelayPlatformData | null> => {
+      if (hasExpressBackend() || quotaExceededRef.current) return null;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
+      try {
+        setSyncStatus('syncing');
+        const res = await mutateCloudRelayPlatform(getPlatformFallbackSnapshot(), updater);
+        if (res) {
+          applyRelayPlatformData(res);
+        } else {
+          setSyncStatus('synced');
+        }
+        return res;
+      } catch (err) {
+        handleCloudSyncFailure(err);
+        return null;
+      }
+    },
+    [applyRelayPlatformData, getPlatformFallbackSnapshot, handleCloudSyncFailure, setSyncStatus]
+  );
+
+  const commitRelayWorkspaceUpdate = useCallback(
+    async (
+      schoolId: string,
+      fallbackDb: DatabaseState,
+      updater: (current: DatabaseState) => DatabaseState | null
+    ): Promise<CloudRelayWorkspaceData | null> => {
+      if (hasExpressBackend() || quotaExceededRef.current) return null;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
+      try {
+        setSyncStatus('syncing');
+        const res = await mutateCloudRelayWorkspace(schoolId, fallbackDb, updater);
+        if (res) {
+          applyRelayWorkspaceData(res, schoolId);
+        } else {
+          setSyncStatus('synced');
+        }
+        return res;
+      } catch (err) {
+        handleCloudSyncFailure(err);
+        return null;
+      }
+    },
+    [applyRelayWorkspaceData, handleCloudSyncFailure, setSyncStatus]
+  );
+
+  const emitHybridSignalAfterMutation = useCallback(
+    async (_syncTimestamp?: string) => {
       if (!autoSyncEnabled || quotaExceededRef.current) return;
       try {
         await publishHybridSyncSignal(CLIENT_DEVICE_SESSION_ID);
@@ -563,7 +727,11 @@ function AppContent() {
 
   const pullIncrementalHybridSync = useCallback(
     async (schoolId: string = activeSchoolIdRef.current) => {
-      if (syncInFlightRef.current || isLocalSyncMutationInFlight()) return;
+      if (backendModeRef.current === 'firestore_relay') return;
+      if (syncInFlightRef.current || isLocalSyncMutationInFlight()) {
+        pendingRemotePullRef.current = true;
+        return;
+      }
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       syncInFlightRef.current = true;
       try {
@@ -573,20 +741,36 @@ function AppContent() {
         }
       } finally {
         syncInFlightRef.current = false;
+        if (pendingRemotePullRef.current) {
+          pendingRemotePullRef.current = false;
+          const targetId = activeSchoolIdRef.current;
+          if (isLocalSyncMutationInFlight()) {
+            window.setTimeout(() => {
+              void pullIncrementalHybridSync(targetId);
+            }, 80);
+          } else {
+            void pullIncrementalHybridSync(targetId);
+          }
+        }
       }
     },
     [applyHybridSyncPayload]
   );
 
-  // 1. Initial Full Sync from Cloud SQL PostgreSQL via /.netlify/functions/sync on startup / school switch
+  // 1. Initial backend detection & Full Sync on startup / school switch
   useEffect(() => {
     const schoolId = activeSchoolId;
     let active = true;
     lastHybridSyncTimeRef.current = null;
 
     void (async () => {
-      await probeServerBackend();
+      const hasServer = await probeServerBackend();
       if (!active || schoolId !== activeSchoolIdRef.current) return;
+      if (!hasServer) {
+        setBackendMode('firestore_relay');
+        return;
+      }
+      setBackendMode('cloud_sql');
       setSyncStatus('syncing');
       const payload = await apiFetchHybridSync(schoolId);
       if (!active || schoolId !== activeSchoolIdRef.current) return;
@@ -602,9 +786,9 @@ function AppContent() {
     };
   }, [activeSchoolId, activeRole, applyHybridSyncPayload, setSyncStatus]);
 
-  // 2. Real-Time Hybrid Signal Listener: listen ONLY to Firestore `sync_signals/global`
+  // 2A. Real-Time Hybrid Signal Listener (Cloud SQL mode ONLY): listen to Firestore `sync_signals/global`
   useEffect(() => {
-    if (!authReady || !autoSyncEnabled || quotaExceeded) return;
+    if (backendMode !== 'cloud_sql' || !authReady || !autoSyncEnabled || quotaExceeded) return;
 
     const unsub = subscribeHybridSyncSignal(
       (signal) => {
@@ -629,7 +813,97 @@ function AppContent() {
     return () => {
       unsub();
     };
-  }, [authReady, autoSyncEnabled, quotaExceeded, pullIncrementalHybridSync, handleCloudSyncFailure]);
+  }, [
+    backendMode,
+    authReady,
+    autoSyncEnabled,
+    quotaExceeded,
+    pullIncrementalHybridSync,
+    handleCloudSyncFailure,
+  ]);
+
+  // 2B. Automatic Real-Time Multi-Device Cloud Relay (Netlify mode when Cloud SQL env vars are unconfigured)
+  useEffect(() => {
+    if (backendMode !== 'firestore_relay' || !authReady || !autoSyncEnabled || quotaExceeded) {
+      return;
+    }
+
+    setSyncStatus('syncing');
+    const unsub = subscribeCloudRelayPlatform(
+      (remote) => {
+        if (!remote) {
+          void ensureCloudRelayPlatformInitialized(getPlatformFallbackSnapshot())
+            .then((initialized) => applyRelayPlatformData(initialized))
+            .catch((err) => handleCloudSyncFailure(err));
+          return;
+        }
+        applyRelayPlatformData(remote);
+      },
+      (err) => {
+        handleCloudSyncFailure(err);
+      }
+    );
+
+    return () => {
+      unsub();
+    };
+  }, [
+    backendMode,
+    authReady,
+    autoSyncEnabled,
+    quotaExceeded,
+    applyRelayPlatformData,
+    getPlatformFallbackSnapshot,
+    handleCloudSyncFailure,
+    setSyncStatus,
+  ]);
+
+  useEffect(() => {
+    if (backendMode !== 'firestore_relay' || !authReady || !autoSyncEnabled || quotaExceeded) {
+      return;
+    }
+
+    const schoolId = activeSchoolId;
+    const unsub = subscribeCloudRelayWorkspace(
+      schoolId,
+      (remoteWs) => {
+        if (schoolId !== activeSchoolIdRef.current) return;
+        if (!remoteWs) {
+          if (ensuringRelayWorkspaceRef.current === schoolId) return;
+          ensuringRelayWorkspaceRef.current = schoolId;
+          void ensureCloudRelayWorkspaceInitialized(schoolId, loadDatabase(schoolId))
+            .then((initialized) => {
+              if (schoolId === activeSchoolIdRef.current) {
+                applyRelayWorkspaceData(initialized, schoolId);
+              }
+            })
+            .catch((err) => handleCloudSyncFailure(err))
+            .finally(() => {
+              if (ensuringRelayWorkspaceRef.current === schoolId) {
+                ensuringRelayWorkspaceRef.current = null;
+              }
+            });
+          return;
+        }
+        applyRelayWorkspaceData(remoteWs, schoolId);
+      },
+      (err) => {
+        handleCloudSyncFailure(err);
+      }
+    );
+
+    return () => {
+      unsub();
+    };
+  }, [
+    backendMode,
+    activeSchoolId,
+    authReady,
+    autoSyncEnabled,
+    quotaExceeded,
+    applyRelayWorkspaceData,
+    handleCloudSyncFailure,
+  ]);
 
   const flushOfflineVotes = useCallback(async () => {
     if (flushingQueueRef.current) return;
@@ -672,6 +946,45 @@ function AppContent() {
           } else {
             lastError = 'Backend sinkronisasi sedang tidak dapat dijangkau.';
           }
+        } else if (!syncedServer && !hasServer) {
+          if (!quotaExceededRef.current) {
+            try {
+              const relayVoteRes = await mutateCloudRelayWorkspace(
+                itemSchoolId,
+                loadDatabase(itemSchoolId),
+                (currentDb) => {
+                  const voterIdx = currentDb.voters.findIndex((v) => v.id === item.voterId);
+                  let targetDb = currentDb;
+                  if (voterIdx === -1) {
+                    targetDb = {
+                      ...currentDb,
+                      voters: [...currentDb.voters, { ...item.voterSnapshot, hasVoted: false }],
+                    };
+                  }
+                  const targetVoter = targetDb.voters.find((v) => v.id === item.voterId);
+                  if (!targetVoter || targetVoter.hasVoted) {
+                    return null;
+                  }
+                  const castRes = castVoteInState(
+                    targetDb,
+                    item.voterId,
+                    item.candidateId,
+                    item.votedAt
+                  );
+                  return castRes.nextState;
+                }
+              );
+              syncedServer = true;
+              syncedFirestore = true;
+              lastError = undefined;
+              if (relayVoteRes && itemSchoolId === activeSchoolIdRef.current) {
+                applyRelayWorkspaceData(relayVoteRes, itemSchoolId);
+              }
+            } catch (err) {
+              lastError =
+                err instanceof Error ? err.message : 'Gagal menyinkronkan suara ke Cloud Relay.';
+            }
+          }
         } else {
           syncedFirestore = true;
         }
@@ -686,7 +999,7 @@ function AppContent() {
           lastError,
         };
 
-        if (isOfflineVoteCompleted(updatedItem, false, hasServer)) {
+        if (isOfflineVoteCompleted(updatedItem, false, true)) {
           completedCount += 1;
         } else {
           remainingQueue.push(updatedItem);
@@ -698,26 +1011,30 @@ function AppContent() {
 
       if (completedCount > 0) {
         const curSchoolId = activeSchoolIdRef.current;
-        const latestServerDb = await apiFetchLatestState(curSchoolId);
-        if (latestServerDb) {
-          const reconciled = reconcilePendingVotesIntoDb(
-            latestServerDb,
-            filterOfflineVotesBySchool(remainingQueue, curSchoolId)
-          );
-          setDb(reconciled);
-          setCloudSummary(buildOptimisticCloudSummary(reconciled, SHARED_WORKSPACE_OWNER_ID));
+        if (hasServer) {
+          const latestServerDb = await apiFetchLatestState(curSchoolId);
+          if (latestServerDb) {
+            const reconciled = reconcilePendingVotesIntoDb(
+              latestServerDb,
+              filterOfflineVotesBySchool(remainingQueue, curSchoolId)
+            );
+            setDb(reconciled);
+            setCloudSummary(buildOptimisticCloudSummary(reconciled, SHARED_WORKSPACE_OWNER_ID));
+          }
+          await emitHybridSignalAfterMutation(latestSyncTimestamp);
         }
-        await emitHybridSignalAfterMutation(latestSyncTimestamp);
         notifyRef.current(
           'success',
           'Sinkronisasi Offline Berhasil',
-          `${completedCount} suara yang tersimpan offline telah otomatis disimpan ke Cloud SQL.`
+          hasServer
+            ? `${completedCount} suara yang tersimpan offline telah otomatis disimpan ke Cloud SQL.`
+            : `${completedCount} suara yang tersimpan offline telah otomatis disinkronkan real-time ke seluruh perangkat.`
         );
       }
     } finally {
       flushingQueueRef.current = false;
     }
-  }, [emitHybridSignalAfterMutation, setCloudSummary]);
+  }, [applyRelayWorkspaceData, emitHybridSignalAfterMutation, setCloudSummary]);
 
   // Automatic flush triggers when internet connection returns or app becomes active
   useEffect(() => {
@@ -851,6 +1168,18 @@ function AppContent() {
       void apiExpireProToReguler(activeSchool.id).then((res) => {
         if (res?.ok) {
           void emitHybridSignalAfterMutation(res.syncTimestamp);
+        } else if (res === null && !hasExpressBackend()) {
+          void commitRelayPlatformUpdate((cur) => ({
+            ...cur,
+            schools: cur.schools.map((s) =>
+              s.id === activeSchool.id ? result.nextSchool! : s
+            ),
+          }));
+          void commitRelayWorkspaceUpdate(activeSchool.id, savedDb, (cur) => ({
+            ...cur,
+            settings: checkAndApplyProExpiration(result.nextSchool!, cur.settings, masterSettings)
+              .nextSettings,
+          }));
         }
       });
 
@@ -866,7 +1195,14 @@ function AppContent() {
     runExpiryCheck();
     const interval = window.setInterval(runExpiryCheck, 60000);
     return () => window.clearInterval(interval);
-  }, [activeSchool, activeAdmin, masterSettings, emitHybridSignalAfterMutation]);
+  }, [
+    activeSchool,
+    activeAdmin,
+    masterSettings,
+    emitHybridSignalAfterMutation,
+    commitRelayPlatformUpdate,
+    commitRelayWorkspaceUpdate,
+  ]);
 
   useEffect(() => {
     if (
@@ -1012,6 +1348,17 @@ function AppContent() {
           ).then((res) => {
             if (res?.ok) {
               void emitHybridSignalAfterMutation(res.syncTimestamp);
+            } else if (res === null && !hasExpressBackend()) {
+              void commitRelayWorkspaceUpdate(resolvedSchoolId, saved, (cur) => ({
+                ...cur,
+                auditLogs: addAuditLog(
+                  cur.auditLogs,
+                  admin.fullName,
+                  admin.role,
+                  'ADMIN_LOGIN',
+                  `Login ke halaman sekolah sebagai ${admin.role}.`
+                ),
+              }));
             }
           });
         }
@@ -1045,10 +1392,37 @@ function AppContent() {
       throw new Error(serverRes.error || 'Pendaftaran akun sekolah ditolak oleh server.');
     }
 
+    const initDb = createInitialSchoolDatabase(school, initialAdmin);
+
+    if (serverRes === null && !hasExpressBackend()) {
+      const cleanUser = school.adminUsername.trim().toLowerCase();
+      const cleanNpsn = school.npsn.trim();
+      const relayRes = await mutateCloudRelayPlatform(getPlatformFallbackSnapshot(), (cur) => {
+        const dupUser = cur.schools.find(
+          (s) => s.adminUsername.trim().toLowerCase() === cleanUser
+        );
+        if (dupUser) {
+          throw new Error(`Username @${cleanUser} sudah digunakan oleh sekolah lain.`);
+        }
+        const dupNpsn = cur.schools.find((s) => s.npsn.trim() === cleanNpsn);
+        if (dupNpsn) {
+          throw new Error(`NPSN ${cleanNpsn} sudah terdaftar pada sistem.`);
+        }
+        return {
+          ...cur,
+          schools: mergeSchoolRegistries(cur.schools, [school]),
+        };
+      });
+      await ensureCloudRelayWorkspaceInitialized(school.id, initDb);
+      if (relayRes) {
+        applyRelayPlatformData(relayRes);
+      }
+      saveDatabase(initDb, true, school.id);
+      return;
+    }
+
     const updatedSchools = saveSchoolsRegistry([...loadSchoolsRegistry(), school]);
     setSchools(updatedSchools);
-
-    const initDb = createInitialSchoolDatabase(school, initialAdmin);
     saveDatabase(initDb, true, school.id);
 
     if (serverRes?.ok) {
@@ -1128,6 +1502,18 @@ function AppContent() {
     const serverRes = await apiUpdateSchoolStatus(school.id, nextStatus, masterEmail, rejectionReason);
     if (serverRes?.ok) {
       void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    } else if (serverRes === null && !hasExpressBackend()) {
+      await commitRelayPlatformUpdate((cur) => ({
+        ...cur,
+        schools: cur.schools.map((s) =>
+          s.id === school.id
+            ? transitionSchoolStatus(s, nextStatus, masterEmail, rejectionReason)
+            : s
+        ),
+      }));
+      if (nextStatus === 'verified') {
+        await ensureCloudRelayWorkspaceInitialized(school.id, loadDatabase(school.id));
+      }
     }
 
     const statusLabelMap: Record<SchoolStatus, string> = {
@@ -1206,17 +1592,34 @@ function AppContent() {
     const serverRes = await apiDeleteSchool(school.id, masterEmail);
     if (serverRes?.ok) {
       void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    } else if (serverRes === null && !hasExpressBackend()) {
+      await commitRelayPlatformUpdate((cur) => ({
+        ...cur,
+        schools: cur.schools.filter((s) => s.id !== school.id),
+        proRequests: cur.proRequests.filter((r) => r.schoolId !== school.id),
+        supportMessages: cur.supportMessages.filter((m) => m.schoolId !== school.id),
+      }));
     }
     notify('info', 'Akun Sekolah Dihapus', `${school.schoolName} dihapus dari sistem.`);
   };
 
   const handleSaveMasterSettings = async (nextMasterSettings: MasterPlatformSettings) => {
-    const saved = saveMasterPlatformSettings(nextMasterSettings);
+    const stampedSettings: MasterPlatformSettings = {
+      ...nextMasterSettings,
+      updatedBy: activeAdmin?.email || nextMasterSettings.updatedBy || MASTER_ADMIN_EMAIL,
+      updatedAt: new Date().toISOString(),
+    };
+    const saved = saveMasterPlatformSettings(stampedSettings);
     setMasterSettings(saved);
     const masterEmail = activeAdmin?.email || MASTER_ADMIN_EMAIL;
     const serverRes = await apiUpdateMasterSettings(saved, masterEmail);
     if (serverRes?.ok) {
       void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    } else if (serverRes === null && !hasExpressBackend()) {
+      await commitRelayPlatformUpdate((cur) => ({
+        ...cur,
+        masterSettings: saved,
+      }));
     }
     notify('success', 'Pengaturan Master Disimpan', 'Kebijakan multi-sekolah diperbarui.');
   };
@@ -1377,28 +1780,81 @@ function AppContent() {
       }
 
       if (!isBrowserOffline && !hasExpressBackend()) {
-        const castRes = castVoteInState(
-          latestLocalDb,
-          activeVoterId,
-          candidateId,
-          new Date().toISOString()
-        );
-        const saved = commitDb({ ...castRes.nextState, schoolId });
-        setCloudSummary(buildOptimisticCloudSummary(saved, SHARED_WORKSPACE_OWNER_ID));
-        setActiveVoterSnapshot({
-          ...targetVoter,
-          hasVoted: true,
-          votedAt: castRes.receipt.timestamp,
-          votedCandidateId: candidateId,
-        });
-        setLocalMutationCounter((c) => c + 1);
-        setImmediateGasPushCounter((c) => c + 1);
-        notify(
-          'success',
-          'Suara Tercatat',
-          'Terima kasih, suara sah Anda telah disimpan pada perangkat ini.'
-        );
-        return castRes.receipt;
+        if (!quotaExceededRef.current) {
+          try {
+            const votedAtIso = new Date().toISOString();
+            let capturedReceipt: VoteReceipt | null = null;
+            let transactionRejectError: string | null = null;
+
+            const relayWs = await mutateCloudRelayWorkspace(
+              schoolId,
+              latestLocalDb,
+              (currentDb) => {
+                const voterInDb = currentDb.voters.find((v) => v.id === activeVoterId);
+                if (!voterInDb) {
+                  transactionRejectError = 'Data pemilih tidak ditemukan pada server.';
+                  return null;
+                }
+                if (voterInDb.hasVoted) {
+                  transactionRejectError =
+                    'Anda sudah menggunakan hak suara dan tidak dapat memilih ulang.';
+                  return null;
+                }
+                const castRes = castVoteInState(currentDb, activeVoterId, candidateId, votedAtIso);
+                capturedReceipt = castRes.receipt;
+                return castRes.nextState;
+              }
+            );
+
+            if (transactionRejectError) {
+              notify('error', 'Pengiriman Suara Gagal', transactionRejectError);
+              return null;
+            }
+
+            if (relayWs && capturedReceipt) {
+              applyRelayWorkspaceData(relayWs, schoolId);
+              setActiveVoterSnapshot({
+                ...targetVoter,
+                hasVoted: true,
+                votedAt: (capturedReceipt as VoteReceipt).timestamp,
+                votedCandidateId: candidateId,
+              });
+              setLocalMutationCounter((c) => c + 1);
+              setImmediateGasPushCounter((c) => c + 1);
+              notify(
+                'success',
+                'Suara Tercatat',
+                'Terima kasih, suara sah Anda telah disimpan & disinkronkan real-time.'
+              );
+              return capturedReceipt;
+            }
+          } catch (relayErr) {
+            handleCloudSyncFailure(relayErr);
+          }
+        } else {
+          const castRes = castVoteInState(
+            latestLocalDb,
+            activeVoterId,
+            candidateId,
+            new Date().toISOString()
+          );
+          const saved = commitDb({ ...castRes.nextState, schoolId });
+          setCloudSummary(buildOptimisticCloudSummary(saved, SHARED_WORKSPACE_OWNER_ID));
+          setActiveVoterSnapshot({
+            ...targetVoter,
+            hasVoted: true,
+            votedAt: castRes.receipt.timestamp,
+            votedCandidateId: candidateId,
+          });
+          setLocalMutationCounter((c) => c + 1);
+          setImmediateGasPushCounter((c) => c + 1);
+          notify(
+            'success',
+            'Suara Tercatat',
+            'Terima kasih, suara sah Anda telah disimpan pada perangkat ini.'
+          );
+          return castRes.receipt;
+        }
       }
 
       // Fallback offline: simpan aman di antrean lokal hingga kembali online
@@ -1551,6 +2007,20 @@ function AppContent() {
     void apiToggleSecretMode(nextHide, actorName, actorRole, schoolId).then((res) => {
       if (res?.ok) {
         void emitHybridSignalAfterMutation(res.syncTimestamp);
+      } else if (res === null && !hasExpressBackend()) {
+        void commitRelayWorkspaceUpdate(schoolId, saved, (cur) => ({
+          ...cur,
+          settings: { ...cur.settings, hideLiveResults: nextHide },
+          auditLogs: addAuditLog(
+            cur.auditLogs,
+            actorName,
+            actorRole,
+            'TOGGLE_SECRET_MODE',
+            nextHide
+              ? 'Menyembunyikan angka hasil pada Live Monitor.'
+              : 'Menampilkan angka hasil pada Live Monitor.'
+          ),
+        }));
       }
     });
     notify(
@@ -1562,7 +2032,7 @@ function AppContent() {
     );
   };
 
-  // CSV Import handler: save to Cloud SQL via /.netlify/functions/sync then publish sync_signals/global
+  // CSV Import handler: save to Cloud SQL or Cloud Relay
   const handleImportCsvVoters = async (
     importedVoters: Voter[],
     skippedCount: number
@@ -1603,8 +2073,10 @@ function AppContent() {
     const res = await apiRestoreDatabase(saved, false, schoolId);
     if (res?.ok) {
       await emitHybridSignalAfterMutation(res.syncTimestamp);
+    } else if (res === null && !hasExpressBackend()) {
+      await commitRelayWorkspaceUpdate(schoolId, saved, () => saved);
     } else {
-      setSyncStatus(res === null && !hasExpressBackend() ? 'idle' : 'error');
+      setSyncStatus('error');
     }
   };
 
@@ -1634,8 +2106,20 @@ function AppContent() {
     ).then((res) => {
       if (res?.ok) {
         void emitHybridSignalAfterMutation(res.syncTimestamp);
+      } else if (res === null && !hasExpressBackend()) {
+        void commitRelayWorkspaceUpdate(schoolId, saved, (cur) => ({
+          ...cur,
+          voters: nextVoters,
+          auditLogs: addAuditLog(
+            cur.auditLogs,
+            activeAdmin.fullName,
+            activeAdmin.role,
+            action,
+            detail
+          ),
+        }));
       } else {
-        setSyncStatus(res === null && !hasExpressBackend() ? 'idle' : 'error');
+        setSyncStatus('error');
       }
     });
   };
@@ -1658,6 +2142,16 @@ function AppContent() {
           activeAdmin.role,
           schoolId
         );
+        if (serverRes === null && !hasExpressBackend()) {
+          await commitRelayWorkspaceUpdate(schoolId, saved, (cur) => {
+            try {
+              return applyVoterEditInState(cur, voterId, payload, activeAdmin).nextState;
+            } catch {
+              return saved;
+            }
+          });
+          return;
+        }
         const serverDb = serverRes && serverRes.ok ? serverRes.db : undefined;
         const serverEditedVoter = serverDb?.voters.find((v) => v.id === voterId);
         const localEditedVoter = nextState.voters.find((v) => v.id === voterId);
@@ -1730,8 +2224,20 @@ function AppContent() {
     ).then((res) => {
       if (res?.ok) {
         void emitHybridSignalAfterMutation(res.syncTimestamp);
+      } else if (res === null && !hasExpressBackend()) {
+        void commitRelayWorkspaceUpdate(schoolId, saved, (cur) => ({
+          ...cur,
+          candidates: nextCandidates,
+          auditLogs: addAuditLog(
+            cur.auditLogs,
+            activeAdmin.fullName,
+            activeAdmin.role,
+            action,
+            detail
+          ),
+        }));
       } else {
-        setSyncStatus(res === null && !hasExpressBackend() ? 'idle' : 'error');
+        setSyncStatus('error');
       }
     });
   };
@@ -1741,7 +2247,7 @@ function AppContent() {
     const schoolId = activeSchoolIdRef.current;
     const cleanAdmins = filterPanitiaForSchoolAdmin(nextAdmins);
     const nextLogs = addAuditLog(db.auditLogs, activeAdmin.fullName, activeAdmin.role, action, detail);
-    commitDb({ ...db, schoolId, admins: cleanAdmins, auditLogs: nextLogs });
+    const saved = commitDb({ ...db, schoolId, admins: cleanAdmins, auditLogs: nextLogs });
     setImmediateGasPushCounter((c) => c + 1);
     setSyncStatus('syncing');
     void apiUpdateAdmins(
@@ -1754,8 +2260,20 @@ function AppContent() {
     ).then((res) => {
       if (res?.ok) {
         void emitHybridSignalAfterMutation(res.syncTimestamp);
+      } else if (res === null && !hasExpressBackend()) {
+        void commitRelayWorkspaceUpdate(schoolId, saved, (cur) => ({
+          ...cur,
+          admins: cleanAdmins,
+          auditLogs: addAuditLog(
+            cur.auditLogs,
+            activeAdmin.fullName,
+            activeAdmin.role,
+            action,
+            detail
+          ),
+        }));
       } else {
-        setSyncStatus(res === null && !hasExpressBackend() ? 'idle' : 'error');
+        setSyncStatus('error');
       }
     });
   };
@@ -1785,8 +2303,20 @@ function AppContent() {
     ).then((res) => {
       if (res?.ok) {
         void emitHybridSignalAfterMutation(res.syncTimestamp);
+      } else if (res === null && !hasExpressBackend()) {
+        void commitRelayWorkspaceUpdate(schoolId, saved, (cur) => ({
+          ...cur,
+          settings: enforcedSettings,
+          auditLogs: addAuditLog(
+            cur.auditLogs,
+            activeAdmin.fullName,
+            activeAdmin.role,
+            action,
+            detail
+          ),
+        }));
       } else {
-        setSyncStatus(res === null && !hasExpressBackend() ? 'idle' : 'error');
+        setSyncStatus('error');
       }
     });
   };
@@ -1808,8 +2338,12 @@ function AppContent() {
     void apiResetElection(activeAdmin, schoolId).then((res) => {
       if (res?.ok) {
         void emitHybridSignalAfterMutation(res.syncTimestamp);
+      } else if (res === null && !hasExpressBackend()) {
+        void commitRelayWorkspaceUpdate(schoolId, saved, (cur) =>
+          resetElectionData({ ...cur, schoolId }, activeAdmin)
+        );
       } else {
-        setSyncStatus(res === null && !hasExpressBackend() ? 'idle' : 'error');
+        setSyncStatus('error');
       }
     });
 
@@ -1829,7 +2363,7 @@ function AppContent() {
             logByAdmin.fullName,
             logByAdmin.role,
             'RESTORE_FROM_CLOUDSQL',
-            `Memuat ${nextDb.voters.length} DPT dan ${nextDb.candidates.length} Paslon tersinkron dari Cloud SQL PostgreSQL.`
+            `Memuat ${nextDb.voters.length} DPT dan ${nextDb.candidates.length} Paslon tersinkron dari penyimpanan cloud.`
           )
         : nextDb.auditLogs;
       const normalized = saveDatabase(
@@ -1845,10 +2379,12 @@ function AppContent() {
       void apiRestoreDatabase(normalized, false, schoolId).then((res) => {
         if (res?.ok) {
           void emitHybridSignalAfterMutation(res.syncTimestamp);
+        } else if (res === null && !hasExpressBackend()) {
+          void commitRelayWorkspaceUpdate(schoolId, normalized, () => normalized);
         }
       });
     },
-    [emitHybridSignalAfterMutation, setCloudSummary]
+    [commitRelayWorkspaceUpdate, emitHybridSignalAfterMutation, setCloudSummary]
   );
 
   const handleRestoreFromCloud = (nextDb: DatabaseState) => {
@@ -1865,10 +2401,12 @@ function AppContent() {
       void apiRestoreDatabase(remoteDb, true, schoolId).then((res) => {
         if (res?.ok) {
           void emitHybridSignalAfterMutation(res.syncTimestamp);
+        } else if (res === null && !hasExpressBackend()) {
+          void commitRelayWorkspaceUpdate(schoolId, remoteDb, () => remoteDb);
         }
       });
     },
-    [emitHybridSignalAfterMutation, setCloudSummary]
+    [commitRelayWorkspaceUpdate, emitHybridSignalAfterMutation, setCloudSummary]
   );
 
   // Mode Pro & Support Chat Handlers
@@ -1889,6 +2427,13 @@ function AppContent() {
         )
       );
       void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    } else if (serverRes === null && !hasExpressBackend()) {
+      await commitRelayPlatformUpdate((cur) => ({
+        ...cur,
+        schools: cur.schools.map((s) =>
+          s.id === targetSchool.id ? activateProDemoInSchool(s) : s
+        ),
+      }));
     }
     notify(
       'success',
@@ -1914,6 +2459,13 @@ function AppContent() {
         )
       );
       void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    } else if (serverRes === null && !hasExpressBackend()) {
+      await commitRelayPlatformUpdate((cur) => ({
+        ...cur,
+        schools: cur.schools.map((s) =>
+          s.id === targetSchool.id ? dismissProDemoInSchool(s) : s
+        ),
+      }));
     }
     notify(
       'info',
@@ -1970,6 +2522,11 @@ function AppContent() {
 
     if (serverRes?.ok) {
       void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    } else if (serverRes === null && !hasExpressBackend()) {
+      await commitRelayPlatformUpdate((cur) => ({
+        ...cur,
+        proRequests: mergeProRequestsDelta(cur.proRequests, [finalReq]),
+      }));
     }
     notify(
       'success',
@@ -2041,6 +2598,24 @@ function AppContent() {
 
     if (serverRes?.ok) {
       void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    } else if (serverRes === null && !hasExpressBackend()) {
+      await commitRelayPlatformUpdate((cur) => ({
+        ...cur,
+        proRequests: mergeProRequestsDelta(cur.proRequests, [updatedReq]),
+        schools:
+          params.decision === 'approved'
+            ? cur.schools.map((s) =>
+                s.id === existingReq.schoolId
+                  ? activatePaidProInSchool(s, {
+                      packageId: existingReq.packageId,
+                      packageName: existingReq.packageName,
+                      durationDays: existingReq.durationDays,
+                      receiptCode,
+                    })
+                  : s
+              )
+            : cur.schools,
+      }));
     }
 
     notify(
@@ -2063,6 +2638,15 @@ function AppContent() {
     const serverRes = await apiMarkProNotificationsRead(schoolId);
     if (serverRes?.ok) {
       void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    } else if (serverRes === null && !hasExpressBackend()) {
+      void commitRelayPlatformUpdate((cur) => ({
+        ...cur,
+        proRequests: cur.proRequests.map((r) =>
+          r.schoolId === schoolId && !r.notifiedSchool && r.status !== 'pending'
+            ? { ...r, notifiedSchool: true, updatedAt: nowIso }
+            : r
+        ),
+      }));
     }
   };
 
@@ -2091,6 +2675,12 @@ function AppContent() {
         setProPaymentMethods(saveProPaymentMethodsCache(serverRes.proPaymentMethods));
       }
       void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    } else if (serverRes === null && !hasExpressBackend()) {
+      await commitRelayPlatformUpdate((cur) => ({
+        ...cur,
+        proPackages: params.proPackages || cur.proPackages,
+        proPaymentMethods: params.proPaymentMethods || cur.proPaymentMethods,
+      }));
     }
     notify('success', 'Konfigurasi Mode Pro Disimpan', 'Paket & metode pembayaran diperbarui.');
   };
@@ -2106,19 +2696,20 @@ function AppContent() {
 
     const nowIso = new Date().toISOString();
     const durationDays = Math.max(1, params.durationDays || 30);
-    let optimisticSchool: SchoolAccount;
-    if (params.planTier === 'PRO') {
-      optimisticSchool = activatePaidProInSchool(targetSchool, {
-        packageId: 'manual_master',
-        packageName: `Aktivasi Manual Master (${durationDays} Hari)`,
-        durationDays,
-        receiptCode: `MNL-${Date.now().toString(36).toUpperCase()}`,
-      });
-    } else if (params.planTier === 'PRO_DEMO') {
-      optimisticSchool = activateProDemoInSchool(targetSchool);
-    } else {
-      optimisticSchool = {
-        ...targetSchool,
+    const applyPlanChange = (schoolItem: SchoolAccount): SchoolAccount => {
+      if (params.planTier === 'PRO') {
+        return activatePaidProInSchool(schoolItem, {
+          packageId: 'manual_master',
+          packageName: `Aktivasi Manual Master (${durationDays} Hari)`,
+          durationDays,
+          receiptCode: `MNL-${Date.now().toString(36).toUpperCase()}`,
+        });
+      }
+      if (params.planTier === 'PRO_DEMO') {
+        return activateProDemoInSchool(schoolItem);
+      }
+      return {
+        ...schoolItem,
         planTier: 'REGULER',
         proExpiresAt: undefined,
         activePackageId: undefined,
@@ -2126,7 +2717,9 @@ function AppContent() {
         proUpdatedAt: nowIso,
         updatedAt: nowIso,
       };
-    }
+    };
+
+    const optimisticSchool = applyPlanChange(targetSchool);
 
     setSchools(
       saveSchoolsRegistry(
@@ -2147,6 +2740,11 @@ function AppContent() {
         )
       );
       void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    } else if (serverRes === null && !hasExpressBackend()) {
+      await commitRelayPlatformUpdate((cur) => ({
+        ...cur,
+        schools: cur.schools.map((s) => (s.id === params.schoolId ? applyPlanChange(s) : s)),
+      }));
     }
 
     notify(
@@ -2184,6 +2782,11 @@ function AppContent() {
     );
     if (serverRes?.ok) {
       void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    } else if (serverRes === null && !hasExpressBackend()) {
+      await commitRelayPlatformUpdate((cur) => ({
+        ...cur,
+        supportMessages: mergeSupportMessagesDelta(cur.supportMessages, [savedMsg]),
+      }));
     }
     return true;
   };
@@ -2193,7 +2796,7 @@ function AppContent() {
     readerRole: ChatSenderRole;
   }) => {
     const nowIso = new Date().toISOString();
-    const nextMsgs = loadSupportMessagesCache().map((m) => {
+    const markRead = (m: SupportChatMessage): SupportChatMessage => {
       if (m.schoolId !== params.schoolId) return m;
       if (params.readerRole === 'MASTER_ADMIN' && m.senderRole === 'SCHOOL_ADMIN' && !m.readByMaster) {
         return { ...m, readByMaster: true, updatedAt: nowIso };
@@ -2202,11 +2805,17 @@ function AppContent() {
         return { ...m, readBySchool: true, updatedAt: nowIso };
       }
       return m;
-    });
+    };
+    const nextMsgs = loadSupportMessagesCache().map(markRead);
     setSupportMessages(saveSupportMessagesCache(nextMsgs));
     const serverRes = await apiMarkChatRead(params);
     if (serverRes?.ok) {
       void emitHybridSignalAfterMutation(serverRes.syncTimestamp);
+    } else if (serverRes === null && !hasExpressBackend()) {
+      void commitRelayPlatformUpdate((cur) => ({
+        ...cur,
+        supportMessages: cur.supportMessages.map(markRead),
+      }));
     }
   };
 
@@ -2350,7 +2959,11 @@ function AppContent() {
               setDb(nextDb);
               setLocalMutationCounter((c) => c + 1);
             }
-            void emitHybridSignalAfterMutation();
+            if (hasExpressBackend()) {
+              void emitHybridSignalAfterMutation();
+            } else {
+              void commitRelayWorkspaceUpdate(targetSchoolId, nextDb, () => nextDb);
+            }
           }}
           onNotify={notify}
         />

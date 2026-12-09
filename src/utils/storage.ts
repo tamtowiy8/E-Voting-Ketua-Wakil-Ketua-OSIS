@@ -24,7 +24,7 @@ import {
   loadPendingOfflineVotes,
   reconcilePendingVotesIntoDb,
 } from './offlineVoteQueue';
-import { isHybridServerFallback } from './hybridSyncLogic';
+import { computeOverlapSinceTimestamp, isHybridServerFallback } from './hybridSyncLogic';
 import { shouldAcceptServerState } from './syncArbitration';
 import {
   CANONICAL_DEFAULT_SCHOOL_ID,
@@ -580,6 +580,10 @@ export function hasExpressBackend(): boolean {
   return serverBackendStatus === 'ready';
 }
 
+export function getServerBackendStatus(): ServerBackendStatus {
+  return serverBackendStatus;
+}
+
 export async function probeServerBackend(): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return false;
@@ -706,8 +710,9 @@ export async function apiFetchHybridSync(
   }
   try {
     const params = new URLSearchParams({ schoolId });
-    if (since && since.trim()) {
-      params.set('since', since.trim());
+    const safeSince = computeOverlapSinceTimestamp(since, 2000);
+    if (safeSince) {
+      params.set('since', safeSince);
     }
     const res = await fetch(`${HYBRID_SYNC_ENDPOINT}?${params.toString()}`, {
       cache: 'no-store',

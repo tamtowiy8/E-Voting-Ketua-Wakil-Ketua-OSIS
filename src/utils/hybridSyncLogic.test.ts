@@ -3,11 +3,16 @@ import assert from 'node:assert/strict';
 import type { DatabaseState, SchoolAccount } from '../types/evoting.ts';
 import { SEED_DATABASE } from '../data/seedData.ts';
 import {
+  computeOverlapSinceTimestamp,
   isHybridServerFallback,
   mergeHybridDeltaIntoDb,
   mergeSchoolsDelta,
+  sanitizeAdminsForRelay,
+  sanitizeSchoolsForRelay,
   shouldPullFromSignal,
+  stripUndefinedDeep,
 } from './hybridSyncLogic.ts';
+import { verifyPasswordCredential } from './schoolRegistry.ts';
 
 test('shouldPullFromSignal ignores own updates, pending writes, and stale timestamps', () => {
   assert.equal(
@@ -172,3 +177,82 @@ test('isHybridServerFallback detects unconfigured Netlify Cloud SQL responses wi
   );
   assert.equal(isHybridServerFallback({ ok: true, schools: [] }, 200), false);
 });
+
+test('computeOverlapSinceTimestamp subtracts overlap window cleanly without invalidating dates', () => {
+  assert.equal(computeOverlapSinceTimestamp(null), undefined);
+  assert.equal(computeOverlapSinceTimestamp(''), undefined);
+  assert.equal(
+    computeOverlapSinceTimestamp('2026-12-08T10:00:05.000Z', 2000),
+    '2026-12-08T10:00:03.000Z'
+  );
+});
+
+test('stripUndefinedDeep removes nested undefined properties for Firestore compatibility', () => {
+  const cleaned = stripUndefinedDeep({
+    id: 'v1',
+    votedAt: undefined,
+    nested: { a: 1, b: undefined },
+    arr: [1, undefined, { x: 'ok', y: undefined }],
+  });
+  assert.deepEqual(cleaned, {
+    id: 'v1',
+    nested: { a: 1 },
+    arr: [1, { x: 'ok' }],
+  });
+  assert.equal('votedAt' in cleaned, false);
+});
+
+test('sanitizeAdminsForRelay hashes plaintext passwords, filters master admin, and preserves verification', () => {
+  const result = sanitizeAdminsForRelay([
+    {
+      id: 'adm_m',
+      username: 'master',
+      password: 'secret',
+      fullName: 'Master',
+      role: 'MASTER_ADMIN',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+    {
+      id: 'adm_s',
+      username: 'smansakabun',
+      password: 'Smansakabun123!',
+      fullName: 'Admin Sekolah',
+      role: 'SUPERADMIN',
+      whatsappNumber: undefined,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+  ]);
+
+  assert.equal(result.length, 1);
+  assert.equal(result[0].id, 'adm_s');
+  assert.ok(result[0].password.startsWith('sha256$'));
+  assert.equal(verifyPasswordCredential('Smansakabun123!', result[0].password), true);
+  assert.ok(Boolean(result[0].qrToken));
+  assert.equal('whatsappNumber' in result[0], false);
+});
+
+test('sanitizeSchoolsForRelay strips adminPasswordHash before relay storage', () => {
+  const sanitized = sanitizeSchoolsForRelay([
+    {
+      id: 'osis_main',
+      schoolName: 'SMA Negeri 1 Kabun',
+      npsn: '10402911',
+      city: 'Kabupaten Rokan Hulu',
+      academicYear: '2026/2027',
+      electionTitle: 'OSIS',
+      logoUrl: '/logo.png',
+      contactPerson: 'Admin',
+      adminUsername: 'smansakabun',
+      adminPasswordHash: 'sha256$salt$digest',
+      rejectionReason: undefined,
+      status: 'verified',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    },
+  ]);
+
+  assert.equal(sanitized.length, 1);
+  assert.equal('adminPasswordHash' in sanitized[0], false);
+  assert.equal('rejectionReason' in sanitized[0], false);
+});
+

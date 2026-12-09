@@ -45,12 +45,18 @@ import {
   validateAndBuildSchoolRegistration,
 } from '../utils/schoolRegistry';
 import {
+  fetchCloudRelayPlatform,
+  fetchCloudRelayWorkspace,
+} from '../services/firebaseClient';
+import {
   apiAdminQrLogin,
   apiRequestForgotPassword,
   apiResetForgotPassword,
   apiSchoolLogin,
+  hasExpressBackend,
   loadDatabase,
   loadSchoolsRegistry,
+  probeServerBackend,
   saveDatabase,
   saveSchoolsRegistry,
 } from '../utils/storage';
@@ -143,6 +149,67 @@ export function AdminLoginPage({
   const [forgotLoading, setForgotLoading] = useState(false);
   const [challenge, setChallenge] = useState<ForgotChallenge | null>(null);
 
+  const syncRelayWorkspacesForAuth = async (
+    currentSchools: SchoolAccount[],
+    usernameHint?: string
+  ): Promise<SchoolAccount[]> => {
+    const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+    if (!isOnline || hasExpressBackend()) return currentSchools;
+
+    const hasServer = await probeServerBackend();
+    if (hasServer) return currentSchools;
+
+    let effectiveSchools = currentSchools;
+    try {
+      const relayPlatform = await fetchCloudRelayPlatform();
+      if (relayPlatform && relayPlatform.schools.length > 0) {
+        effectiveSchools = saveSchoolsRegistry(
+          mergeSchoolRegistries(loadSchoolsRegistry(), relayPlatform.schools)
+        );
+      }
+    } catch {
+      // Fall back to existing schools list if platform fetch fails
+    }
+
+    const cleanHint = usernameHint?.trim().toLowerCase() || '';
+    const prioritized = [...effectiveSchools].sort((a, b) => {
+      if (cleanHint) {
+        const aHit = a.adminUsername.trim().toLowerCase() === cleanHint ? 0 : 1;
+        const bHit = b.adminUsername.trim().toLowerCase() === cleanHint ? 0 : 1;
+        if (aHit !== bHit) return aHit - bHit;
+      }
+      if (a.status === 'verified' && b.status !== 'verified') return -1;
+      if (b.status === 'verified' && a.status !== 'verified') return 1;
+      return 0;
+    });
+
+    await Promise.all(
+      prioritized.slice(0, 20).map(async (school) => {
+        try {
+          const relayWs = await fetchCloudRelayWorkspace(school.id);
+          if (!relayWs) return;
+          saveDatabase(
+            {
+              schoolId: school.id,
+              settings: relayWs.settings,
+              admins: relayWs.admins,
+              candidates: relayWs.candidates,
+              voters: relayWs.voters,
+              auditLogs: relayWs.auditLogs,
+              lastUpdated: relayWs.updatedAtMs || Date.now(),
+            },
+            true,
+            school.id
+          );
+        } catch {
+          // Ignore single-school relay fetch errors and continue matching
+        }
+      })
+    );
+
+    return effectiveSchools;
+  };
+
   const handleSchoolSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isLoggingIn) return;
@@ -161,7 +228,7 @@ export function AdminLoginPage({
     try {
       const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
 
-      // 1. Try Express multi-school login (silently resolves school on server)
+      // 1. Try Express / Cloud SQL multi-school login (silently resolves school on server)
       if (isOnline) {
         const serverRes = await apiSchoolLogin(trimmedUser, password);
         if (serverRes) {
@@ -189,11 +256,14 @@ export function AdminLoginPage({
         }
       }
 
-      // 2. Check local registered schools silently (never expose unregistered/other schools)
+      // 2. When Cloud SQL is unconfigured (Netlify Relay mode), hydrate latest shared school workspaces first
+      const effectiveSchools = await syncRelayWorkspacesForAuth(schools, trimmedUser);
+
+      // 3. Check local / relay-synced registered schools silently (never expose unregistered/other schools)
       const localResolution = resolveSchoolLoginAcrossWorkspaces(
         trimmedUser,
         password,
-        schools,
+        effectiveSchools,
         (schoolId) => loadDatabase(schoolId).admins
       );
       if (localResolution.ok) {
@@ -252,9 +322,11 @@ export function AdminLoginPage({
         }
       }
 
+      const effectiveSchools = await syncRelayWorkspacesForAuth(schools);
+
       const localResolution = resolveSchoolQrLoginAcrossWorkspaces(
         rawPayload,
-        schools,
+        effectiveSchools,
         (schoolId) => loadDatabase(schoolId).admins
       );
       if (localResolution.ok) {
@@ -432,13 +504,14 @@ export function AdminLoginPage({
       return;
     }
 
-    // Offline fallback across verified schools
+    // Relay / offline fallback across verified schools
+    const effectiveSchools = await syncRelayWorkspacesForAuth(schools, u);
     let matchedSchool: SchoolAccount | null = null;
     let matchedAdmin: AdminUser | null = null;
     let matchedDb: DatabaseState | null = null;
     let foundUsernameOnly = false;
 
-    for (const s of schools) {
+    for (const s of effectiveSchools) {
       if (s.status !== 'verified') continue;
       const schoolDb = loadDatabase(s.id);
       const schoolAdmins = filterPanitiaForSchoolAdmin(schoolDb.admins);

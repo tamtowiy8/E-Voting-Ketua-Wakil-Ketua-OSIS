@@ -11,14 +11,32 @@ import {
   disableNetwork,
   doc,
   enableNetwork,
+  getDoc,
+  getDocFromServer,
   getFirestore,
   onSnapshot,
+  runTransaction,
   serverTimestamp,
   setDoc,
   type Unsubscribe,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
-import type { ThemeSurface, VoterLoginMode } from '../types/evoting';
+import type {
+  AdminUser,
+  AuditLogEntry,
+  Candidate,
+  DatabaseState,
+  ElectionSettings,
+  MasterPlatformSettings,
+  ProPackage,
+  ProPaymentMethod,
+  ProUpgradeRequest,
+  SchoolAccount,
+  SupportChatMessage,
+  ThemeSurface,
+  Voter,
+  VoterLoginMode,
+} from '../types/evoting';
 import {
   formatFirebaseAuthError,
   getQuotaCooldownUntilMs,
@@ -28,8 +46,18 @@ import {
   recordFirestoreQuotaOps,
   saveQuotaCooldownUntil,
 } from '../utils/firebaseSyncLogic';
-import { CANONICAL_DEFAULT_SCHOOL_ID, isValidSchoolId } from '../utils/schoolRegistry';
-import { loadActiveSchoolId } from '../utils/storage';
+import {
+  sanitizeAdminsForRelay,
+  sanitizeSchoolsForRelay,
+  stripUndefinedDeep,
+} from '../utils/hybridSyncLogic';
+import {
+  CANONICAL_DEFAULT_SCHOOL_ID,
+  DEFAULT_MASTER_SETTINGS,
+  isValidSchoolId,
+} from '../utils/schoolRegistry';
+import { DEFAULT_PAYMENT_METHODS, DEFAULT_PRO_PACKAGES } from '../utils/subscriptionLogic';
+import { loadActiveSchoolId, normalizeDatabase } from '../utils/storage';
 
 export const FIRESTORE_PROJECT_ID =
   (firebaseConfig as { projectId?: string }).projectId || 'gen-lang-client-0680921408';
@@ -41,9 +69,13 @@ export const FIRESTORE_DATABASE_ID =
 export const CANONICAL_ELECTION_ID = 'osis_main';
 export const SHARED_WORKSPACE_OWNER_ID = 'osis_shared_workspace';
 
-// Hybrid Architecture: Firestore is used ONLY as a real-time update signal via `sync_signals/global`
+// Hybrid Architecture: Firestore is used as `sync_signals/global` when Cloud SQL is configured,
+// and as automatic multi-device real-time Cloud Relay when Cloud SQL env vars are unconfigured on Netlify.
 export const SYNC_SIGNALS_COLLECTION = 'sync_signals';
 export const GLOBAL_SIGNAL_DOC_ID = 'global';
+export const CLOUD_RELAY_COLLECTION = 'cloud_relay';
+export const CLOUD_RELAY_PLATFORM_DOC_ID = 'platform';
+export const CLOUD_RELAY_WORKSPACES_COLLECTION = 'cloud_relay_workspaces';
 const DEVICE_SESSION_STORAGE_KEY = 'osis_evoting_device_session_id_v1';
 
 function createOrLoadDeviceSessionId(): string {
@@ -72,6 +104,21 @@ export const CLIENT_DEVICE_SESSION_ID = createOrLoadDeviceSessionId();
 const app = initializeApp(firebaseConfig);
 export const firestoreDb = getFirestore(app, FIRESTORE_DATABASE_ID);
 export const auth = getAuth(app);
+
+async function testFirestoreConnection(): Promise<void> {
+  if (isQuotaCooldownActive(loadQuotaCooldownUntil())) return;
+  try {
+    await getDocFromServer(doc(firestoreDb, SYNC_SIGNALS_COLLECTION, GLOBAL_SIGNAL_DOC_ID));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+    }
+  }
+}
+
+if (typeof window !== 'undefined') {
+  void testFirestoreConnection();
+}
 
 type QuotaListener = (err: Error) => void;
 const quotaWaiters = new Set<QuotaListener>();
@@ -412,3 +459,364 @@ export function subscribeHybridSyncSignal(
     }
   );
 }
+
+// --- Automatic Multi-Device Real-Time Cloud Relay (used ONLY when Cloud SQL env vars are unconfigured) ---
+
+export interface CloudRelayPlatformData {
+  masterSettings: MasterPlatformSettings;
+  schools: SchoolAccount[];
+  proPackages: ProPackage[];
+  proPaymentMethods: ProPaymentMethod[];
+  proRequests: ProUpgradeRequest[];
+  supportMessages: SupportChatMessage[];
+  updatedBy: string;
+  updatedAtMs: number;
+}
+
+export interface CloudRelayWorkspaceData {
+  schoolId: string;
+  settings: ElectionSettings;
+  admins: AdminUser[];
+  candidates: Candidate[];
+  voters: Voter[];
+  auditLogs: AuditLogEntry[];
+  updatedBy: string;
+  updatedAtMs: number;
+}
+
+function parseCloudRelayPlatformDoc(raw: Record<string, unknown>): CloudRelayPlatformData {
+  return {
+    masterSettings:
+      raw.masterSettings && typeof raw.masterSettings === 'object'
+        ? { ...DEFAULT_MASTER_SETTINGS, ...(raw.masterSettings as MasterPlatformSettings) }
+        : DEFAULT_MASTER_SETTINGS,
+    schools: Array.isArray(raw.schools) ? (raw.schools as SchoolAccount[]) : [],
+    proPackages:
+      Array.isArray(raw.proPackages) && raw.proPackages.length > 0
+        ? (raw.proPackages as ProPackage[])
+        : DEFAULT_PRO_PACKAGES,
+    proPaymentMethods:
+      Array.isArray(raw.proPaymentMethods) && raw.proPaymentMethods.length > 0
+        ? (raw.proPaymentMethods as ProPaymentMethod[])
+        : DEFAULT_PAYMENT_METHODS,
+    proRequests: Array.isArray(raw.proRequests) ? (raw.proRequests as ProUpgradeRequest[]) : [],
+    supportMessages: Array.isArray(raw.supportMessages)
+      ? (raw.supportMessages as SupportChatMessage[])
+      : [],
+    updatedBy: typeof raw.updated_by === 'string' ? raw.updated_by : '',
+    updatedAtMs: extractTimestampMs(raw.updated_at),
+  };
+}
+
+function serializeCloudRelayPlatformDoc(
+  data: Omit<CloudRelayPlatformData, 'updatedBy' | 'updatedAtMs'>
+) {
+  return stripUndefinedDeep({
+    masterSettings: data.masterSettings || DEFAULT_MASTER_SETTINGS,
+    schools: sanitizeSchoolsForRelay(data.schools || []).slice(0, 500),
+    proPackages: (data.proPackages || DEFAULT_PRO_PACKAGES).slice(0, 100),
+    proPaymentMethods: (data.proPaymentMethods || DEFAULT_PAYMENT_METHODS).slice(0, 100),
+    proRequests: (data.proRequests || []).slice(0, 250),
+    supportMessages: (data.supportMessages || []).slice(-400),
+    updated_by: sanitizeDocId(CLIENT_DEVICE_SESSION_ID, 'dev_relay'),
+    updated_at: serverTimestamp(),
+  });
+}
+
+function parseCloudRelayWorkspaceDoc(
+  schoolId: string,
+  raw: Record<string, unknown>
+): CloudRelayWorkspaceData {
+  const normalized = normalizeDatabase(
+    {
+      schoolId,
+      settings: raw.settings as ElectionSettings | undefined,
+      admins: Array.isArray(raw.admins) ? (raw.admins as AdminUser[]) : undefined,
+      candidates: Array.isArray(raw.candidates) ? (raw.candidates as Candidate[]) : undefined,
+      voters: Array.isArray(raw.voters) ? (raw.voters as Voter[]) : undefined,
+      auditLogs: Array.isArray(raw.auditLogs) ? (raw.auditLogs as AuditLogEntry[]) : undefined,
+      lastUpdated: extractTimestampMs(raw.updated_at) || Date.now(),
+    },
+    schoolId
+  );
+
+  return {
+    schoolId,
+    settings: normalized.settings,
+    admins: normalized.admins,
+    candidates: normalized.candidates,
+    voters: normalized.voters,
+    auditLogs: normalized.auditLogs,
+    updatedBy: typeof raw.updated_by === 'string' ? raw.updated_by : '',
+    updatedAtMs: extractTimestampMs(raw.updated_at),
+  };
+}
+
+function serializeCloudRelayWorkspaceDoc(schoolId: string, dbState: DatabaseState) {
+  return stripUndefinedDeep({
+    schoolId,
+    settings: dbState.settings,
+    admins: sanitizeAdminsForRelay(dbState.admins || []).slice(0, 200),
+    candidates: (dbState.candidates || []).slice(0, 50),
+    voters: (dbState.voters || []).slice(0, 5000),
+    auditLogs: (dbState.auditLogs || []).slice(0, 150),
+    updated_by: sanitizeDocId(CLIENT_DEVICE_SESSION_ID, 'dev_relay'),
+    updated_at: serverTimestamp(),
+  });
+}
+
+export async function fetchCloudRelayPlatform(): Promise<CloudRelayPlatformData | null> {
+  const path = `${CLOUD_RELAY_COLLECTION}/${CLOUD_RELAY_PLATFORM_DOC_ID}`;
+  const docRef = doc(firestoreDb, CLOUD_RELAY_COLLECTION, CLOUD_RELAY_PLATFORM_DOC_ID);
+  try {
+    const snap = await getDoc(docRef);
+    if (!snap.exists()) return null;
+    recordFirestoreQuotaOps({ reads: 1 }, 'Cloud Relay Platform (Baca)');
+    return parseCloudRelayPlatformDoc(snap.data() as Record<string, unknown>);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function ensureCloudRelayPlatformInitialized(
+  fallback: Omit<CloudRelayPlatformData, 'updatedBy' | 'updatedAtMs'>
+): Promise<CloudRelayPlatformData> {
+  const path = `${CLOUD_RELAY_COLLECTION}/${CLOUD_RELAY_PLATFORM_DOC_ID}`;
+  const docRef = doc(firestoreDb, CLOUD_RELAY_COLLECTION, CLOUD_RELAY_PLATFORM_DOC_ID);
+  try {
+    const result = await runFirestoreWrite(() =>
+      runTransaction(firestoreDb, async (tx) => {
+        const snap = await tx.get(docRef);
+        if (snap.exists()) {
+          return parseCloudRelayPlatformDoc(snap.data() as Record<string, unknown>);
+        }
+        const payload = serializeCloudRelayPlatformDoc(fallback);
+        tx.set(docRef, payload);
+        return {
+          ...fallback,
+          schools: payload.schools as SchoolAccount[],
+          updatedBy: CLIENT_DEVICE_SESSION_ID,
+          updatedAtMs: Date.now(),
+        };
+      })
+    );
+    recordFirestoreQuotaOps({ reads: 1, writes: 1 }, 'Cloud Relay Platform (Inisialisasi)');
+    return result;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function mutateCloudRelayPlatform(
+  fallback: Omit<CloudRelayPlatformData, 'updatedBy' | 'updatedAtMs'>,
+  updater: (
+    current: Omit<CloudRelayPlatformData, 'updatedBy' | 'updatedAtMs'>
+  ) => Omit<CloudRelayPlatformData, 'updatedBy' | 'updatedAtMs'> | null
+): Promise<CloudRelayPlatformData | null> {
+  const path = `${CLOUD_RELAY_COLLECTION}/${CLOUD_RELAY_PLATFORM_DOC_ID}`;
+  const docRef = doc(firestoreDb, CLOUD_RELAY_COLLECTION, CLOUD_RELAY_PLATFORM_DOC_ID);
+  try {
+    let wrote = false;
+    const result = await runFirestoreWrite(() =>
+      runTransaction(firestoreDb, async (tx) => {
+        const snap = await tx.get(docRef);
+        const currentBase: Omit<CloudRelayPlatformData, 'updatedBy' | 'updatedAtMs'> = snap.exists()
+          ? parseCloudRelayPlatformDoc(snap.data() as Record<string, unknown>)
+          : fallback;
+        const next = updater({
+          masterSettings: currentBase.masterSettings,
+          schools: currentBase.schools,
+          proPackages: currentBase.proPackages,
+          proPaymentMethods: currentBase.proPaymentMethods,
+          proRequests: currentBase.proRequests,
+          supportMessages: currentBase.supportMessages,
+        });
+        if (!next) {
+          return null;
+        }
+        const payload = serializeCloudRelayPlatformDoc(next);
+        tx.set(docRef, payload);
+        wrote = true;
+        return {
+          ...next,
+          schools: payload.schools as SchoolAccount[],
+          updatedBy: CLIENT_DEVICE_SESSION_ID,
+          updatedAtMs: Date.now(),
+        };
+      })
+    );
+    recordFirestoreQuotaOps(
+      wrote ? { reads: 1, writes: 1 } : { reads: 1 },
+      'Cloud Relay Platform (Mutasi)'
+    );
+    return result;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export function subscribeCloudRelayPlatform(
+  onData: (data: CloudRelayPlatformData | null, meta: { fromCache: boolean }) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const path = `${CLOUD_RELAY_COLLECTION}/${CLOUD_RELAY_PLATFORM_DOC_ID}`;
+  const docRef = doc(firestoreDb, CLOUD_RELAY_COLLECTION, CLOUD_RELAY_PLATFORM_DOC_ID);
+
+  return onSnapshot(
+    docRef,
+    { includeMetadataChanges: false },
+    (snap) => {
+      if (snap.metadata.hasPendingWrites) {
+        return;
+      }
+      if (!snap.metadata.fromCache) {
+        recordFirestoreQuotaOps({ reads: 1 }, 'Cloud Relay Platform (Real-Time)');
+      }
+      if (!snap.exists()) {
+        onData(null, { fromCache: snap.metadata.fromCache });
+        return;
+      }
+      onData(parseCloudRelayPlatformDoc(snap.data() as Record<string, unknown>), {
+        fromCache: snap.metadata.fromCache,
+      });
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.GET, path);
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) {
+          onError(wrapped);
+        }
+      }
+    }
+  );
+}
+
+export async function fetchCloudRelayWorkspace(
+  schoolId: string
+): Promise<CloudRelayWorkspaceData | null> {
+  if (!isValidSchoolId(schoolId)) return null;
+  const path = `${CLOUD_RELAY_WORKSPACES_COLLECTION}/${schoolId}`;
+  const docRef = doc(firestoreDb, CLOUD_RELAY_WORKSPACES_COLLECTION, schoolId);
+  try {
+    const snap = await getDoc(docRef);
+    if (!snap.exists()) return null;
+    recordFirestoreQuotaOps({ reads: 1 }, `Cloud Relay Sekolah (${schoolId})`);
+    return parseCloudRelayWorkspaceDoc(schoolId, snap.data() as Record<string, unknown>);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function ensureCloudRelayWorkspaceInitialized(
+  schoolId: string,
+  fallbackDb: DatabaseState
+): Promise<CloudRelayWorkspaceData> {
+  const safeId = isValidSchoolId(schoolId) ? schoolId : CANONICAL_DEFAULT_SCHOOL_ID;
+  const path = `${CLOUD_RELAY_WORKSPACES_COLLECTION}/${safeId}`;
+  const docRef = doc(firestoreDb, CLOUD_RELAY_WORKSPACES_COLLECTION, safeId);
+  try {
+    const result = await runFirestoreWrite(() =>
+      runTransaction(firestoreDb, async (tx) => {
+        const snap = await tx.get(docRef);
+        if (snap.exists()) {
+          return parseCloudRelayWorkspaceDoc(safeId, snap.data() as Record<string, unknown>);
+        }
+        const payload = serializeCloudRelayWorkspaceDoc(safeId, fallbackDb);
+        tx.set(docRef, payload);
+        return parseCloudRelayWorkspaceDoc(safeId, payload as Record<string, unknown>);
+      })
+    );
+    recordFirestoreQuotaOps({ reads: 1, writes: 1 }, `Cloud Relay Sekolah (${safeId})`);
+    return result;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function mutateCloudRelayWorkspace(
+  schoolId: string,
+  fallbackDb: DatabaseState,
+  updater: (current: DatabaseState) => DatabaseState | null
+): Promise<CloudRelayWorkspaceData | null> {
+  const safeId = isValidSchoolId(schoolId) ? schoolId : CANONICAL_DEFAULT_SCHOOL_ID;
+  const path = `${CLOUD_RELAY_WORKSPACES_COLLECTION}/${safeId}`;
+  const docRef = doc(firestoreDb, CLOUD_RELAY_WORKSPACES_COLLECTION, safeId);
+  try {
+    let wrote = false;
+    const result = await runFirestoreWrite(() =>
+      runTransaction(firestoreDb, async (tx) => {
+        const snap = await tx.get(docRef);
+        const currentParsed = snap.exists()
+          ? parseCloudRelayWorkspaceDoc(safeId, snap.data() as Record<string, unknown>)
+          : null;
+        const currentDb: DatabaseState = currentParsed
+          ? {
+              schoolId: safeId,
+              settings: currentParsed.settings,
+              admins: currentParsed.admins,
+              candidates: currentParsed.candidates,
+              voters: currentParsed.voters,
+              auditLogs: currentParsed.auditLogs,
+              lastUpdated: currentParsed.updatedAtMs || Date.now(),
+            }
+          : normalizeDatabase(fallbackDb, safeId);
+        const nextDb = updater(currentDb);
+        if (!nextDb) {
+          return null;
+        }
+        const payload = serializeCloudRelayWorkspaceDoc(safeId, { ...nextDb, schoolId: safeId });
+        tx.set(docRef, payload);
+        wrote = true;
+        return parseCloudRelayWorkspaceDoc(safeId, payload as Record<string, unknown>);
+      })
+    );
+    recordFirestoreQuotaOps(
+      wrote ? { reads: 1, writes: 1 } : { reads: 1 },
+      `Cloud Relay Sekolah (${safeId})`
+    );
+    return result;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export function subscribeCloudRelayWorkspace(
+  schoolId: string,
+  onData: (data: CloudRelayWorkspaceData | null, meta: { fromCache: boolean }) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const safeId = isValidSchoolId(schoolId) ? schoolId : CANONICAL_DEFAULT_SCHOOL_ID;
+  const path = `${CLOUD_RELAY_WORKSPACES_COLLECTION}/${safeId}`;
+  const docRef = doc(firestoreDb, CLOUD_RELAY_WORKSPACES_COLLECTION, safeId);
+
+  return onSnapshot(
+    docRef,
+    { includeMetadataChanges: false },
+    (snap) => {
+      if (snap.metadata.hasPendingWrites) {
+        return;
+      }
+      if (!snap.metadata.fromCache) {
+        recordFirestoreQuotaOps({ reads: 1 }, `Cloud Relay Sekolah (${safeId})`);
+      }
+      if (!snap.exists()) {
+        onData(null, { fromCache: snap.metadata.fromCache });
+        return;
+      }
+      onData(parseCloudRelayWorkspaceDoc(safeId, snap.data() as Record<string, unknown>), {
+        fromCache: snap.metadata.fromCache,
+      });
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.GET, path);
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) {
+          onError(wrapped);
+        }
+      }
+    }
+  );
+}
+
